@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en" data-design="material" data-mode="dark" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>SyncRoom — Real-Time YouTube Watch Party & Music Rooms</title>
+    <meta
+      name="description"
+      content="Watch YouTube videos and listen to YouTube Music together in real time with synchronized playback, live chat, timestamped moments, emoji reactions, and synced lyrics."
+    />
+    <meta property="og:title" content="SyncRoom — Real-Time YouTube Watch Party & Music Rooms" />
+    <meta
+      property="og:description"
+      content="Create a room with a four-character code and watch YouTube or listen to YouTube Music together in real time."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var raw = localStorage.getItem('syncroom_appearance_v1');
+          var prefs = raw ? JSON.parse(raw) : {};
+          var valid = ['material', 'youtube', 'nothing', 'miuix', 'liquid-glass', 'classic'];
+          var design = valid.indexOf(prefs.designLanguage) >= 0 ? prefs.designLanguage : 'material';
+          var modePref = prefs.colorMode || 'dark';
+          var systemDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var resolved = modePref === 'system' ? (systemDark ? 'dark' : 'light') : modePref;
+          var root = document.documentElement;
+          root.setAttribute('data-design', design);
+          root.setAttribute('data-mode', resolved);
+          if (resolved === 'dark') root.classList.add('dark');
+          else root.classList.remove('dark');
+          if (prefs.reducedMotion) root.setAttribute('data-reduced-motion', 'true');
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="antialiased">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

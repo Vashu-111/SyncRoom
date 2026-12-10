@@ -1,0 +1,1074 @@
+import 'dotenv/config';
+import crypto from 'crypto';
+import http from 'http';
+import path from 'path';
+import express, { type Request, type Response } from 'express';
+import { WebSocket, WebSocketServer } from 'ws';
+import { optionalAuth, requireAuth, type AuthRequest } from './src/middleware/auth.ts';
+import {
+  cleanupExpiredRooms,
+  clearRoomChatInDb,
+  closeRoomInDb,
+  createRoomInDb,
+  getActiveRoomByCode,
+  getCommentsForMediaInDb,
+  getOrCreateUser,
+  getRoomParticipantsInDb,
+  getRoomSnapshotByCode,
+  getUserHostedRoomsInDb,
+  insertChatMessageInDb,
+  insertVideoCommentInDb,
+  joinRoomInDb,
+  removeParticipantInDb,
+  setParticipantMutedInDb,
+  setParticipantOnlineStatus,
+  transferHostInDb,
+  updateRoomPlaybackInDb,
+  updateRoomSettingsInDb,
+  verifyParticipantSession,
+} from './src/db/queries.ts';
+import { lookupLyricsFromLrcLib } from './src/server/lyrics.ts';
+import {
+  chatLimiter,
+  commentLimiter,
+  playbackCommandLimiter,
+  reactionLimiter,
+  roomCreateLimiter,
+  roomLookupLimiter,
+} from './src/server/rateLimit.ts';
+import { fetchYouTubeOEmbed } from './src/server/youtubeMeta.ts';
+import {
+  ALLOWED_REACTION_EMOJIS,
+  validateDisplayName,
+  validateMessageText,
+  validateRoomCode,
+  validateRoomName,
+} from './src/utils/validators.ts';
+import { parseYouTubeUrl } from './src/utils/urlParser.ts';
+import type { MediaSource, PlaybackStatus, PlaylistItem, RoomSettings } from './src/types/syncroom.ts';
+
+const PORT = Number(process.env['PORT'] || 3000);
+const HOST_GRACE_PERIOD_MS = 45_000;
+
+interface ConnectedClient {
+  ws: WebSocket;
+  roomCode: string;
+  roomId: string;
+  participantId: string;
+  sessionToken: string;
+  displayName: string;
+  isHost: boolean;
+  isAlive: boolean;
+}
+
+const roomSockets = new Map<string, Set<ConnectedClient>>();
+const hostGraceTimers = new Map<string, { timer: NodeJS.Timeout; endsAt: number }>();
+const roomSettingsCache = new Map<string, RoomSettings>();
+
+function getClientIp(req: Request): string {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) {
+    return fwd.split(',')[0].trim();
+  }
+  return req.socket.remoteAddress || 'unknown';
+}
+
+function sendJson(ws: WebSocket, payload: Record<string, unknown>) {
+  if (ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(payload));
+  }
+}
+
+function broadcastToRoom(
+  roomCode: string,
+  payload: Record<string, unknown>,
+  excludeParticipantId?: string,
+) {
+  const clients = roomSockets.get(roomCode);
+  if (!clients) return;
+  const serialized = JSON.stringify(payload);
+  for (const client of clients) {
+    if (excludeParticipantId && client.participantId === excludeParticipantId) continue;
+    if (client.ws.readyState === WebSocket.OPEN) {
+      client.ws.send(serialized);
+    }
+  }
+}
+
+function sendToHost(roomCode: string, payload: Record<string, unknown>) {
+  const clients = roomSockets.get(roomCode);
+  if (!clients) return;
+  const serialized = JSON.stringify(payload);
+  for (const client of clients) {
+    if (client.isHost && client.ws.readyState === WebSocket.OPEN) {
+      client.ws.send(serialized);
+    }
+  }
+}
+
+function cancelHostGraceTimer(roomCode: string) {
+  const entry = hostGraceTimers.get(roomCode);
+  if (entry) {
+    clearTimeout(entry.timer);
+    hostGraceTimers.delete(roomCode);
+    broadcastToRoom(roomCode, { type: 'host:status', online: true, graceEndsAt: null });
+  }
+}
+
+function scheduleHostGraceTimer(roomCode: string, roomId: string, disconnectedHostId: string) {
+  cancelHostGraceTimer(roomCode);
+  const endsAt = Date.now() + HOST_GRACE_PERIOD_MS;
+
+  broadcastToRoom(roomCode, {
+    type: 'host:status',
+    online: false,
+    graceEndsAt: endsAt,
+  });
+
+  const timer = setTimeout(async () => {
+    hostGraceTimers.delete(roomCode);
+    const clients = roomSockets.get(roomCode);
+    if (!clients || clients.size === 0) return;
+
+    // Verify the original host hasn't reconnected
+    const hostBack = [...clients].some(
+      (c) => c.participantId === disconnectedHostId && c.ws.readyState === WebSocket.OPEN,
+    );
+    if (hostBack) return;
+
+    // Pick the longest-present connected participant to become the new host
+    const nextHost = [...clients].find((c) => c.ws.readyState === WebSocket.OPEN);
+    if (!nextHost) return;
+
+    try {
+      const ok = await transferHostInDb(roomId, nextHost.participantId);
+      if (ok) {
+        for (const client of clients) {
+          client.isHost = client.participantId === nextHost.participantId;
+        }
+        const participants = await getRoomParticipantsInDb(roomId);
+        broadcastToRoom(roomCode, {
+          type: 'room:host_changed',
+          newHostParticipantId: nextHost.participantId,
+          newHostName: nextHost.displayName,
+          reason: 'timeout',
+          participants,
+        });
+      }
+    } catch (err) {
+      console.error('Auto host transfer failed:', err);
+    }
+  }, HOST_GRACE_PERIOD_MS);
+
+  hostGraceTimers.set(roomCode, { timer, endsAt });
+}
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '64kb' }));
+
+  // Periodic expired-room cleanup (never runs eagerly on startup to obey lazy Cloud SQL pool rule)
+  setInterval(() => {
+    void cleanupExpiredRooms();
+  }, 15 * 60 * 1000);
+
+  // --- REST API ROUTES ---
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ ok: true, serverTime: Date.now() });
+  });
+
+  app.get('/api/time', (_req: Request, res: Response) => {
+    res.json({ serverTime: Date.now() });
+  });
+
+  // Protected user endpoint: list active rooms hosted by signed-in Firebase user
+  app.get('/api/me/rooms', requireAuth, async (req: AuthRequest, res: Response) => {
+    try {
+      const uid = req.user!.uid;
+      const email = req.user!.email ?? '';
+      const name = typeof req.user!.name === 'string' ? req.user!.name : null;
+      await getOrCreateUser(uid, email, name);
+      const activeRooms = await getUserHostedRoomsInDb(uid);
+      res.json({ rooms: activeRooms });
+    } catch (error) {
+      console.error('GET /api/me/rooms failed:', error);
+      res.status(500).json({ error: 'Could not load your active rooms.' });
+    }
+  });
+
+  // Create a new watch party room
+  app.post('/api/rooms', optionalAuth, async (req: AuthRequest, res: Response) => {
+    try {
+      const ip = getClientIp(req);
+      const limit = roomCreateLimiter.consume(ip);
+      if (!limit.allowed) {
+        res.status(429).json({
+          error: 'Too many rooms created recently. Please wait a moment and try again.',
+          retryAfterMs: limit.retryAfterMs,
+        });
+        return;
+      }
+
+      const body = req.body as {
+        roomName?: unknown;
+        displayName?: unknown;
+        mediaSource?: unknown;
+      };
+
+      const nameCheck = validateDisplayName(
+        typeof body.displayName === 'string' ? body.displayName : '',
+      );
+      if (!nameCheck.valid) {
+        res.status(400).json({ error: nameCheck.error });
+        return;
+      }
+
+      const roomName = validateRoomName(typeof body.roomName === 'string' ? body.roomName : '');
+      const mediaSource: MediaSource =
+        body.mediaSource === 'youtube_music' ? 'youtube_music' : 'youtube';
+
+      let firebaseUserId: number | null = null;
+      if (req.user) {
+        const dbUser = await getOrCreateUser(
+          req.user.uid,
+          req.user.email ?? '',
+          typeof req.user.name === 'string' ? req.user.name : nameCheck.sanitized,
+        );
+        firebaseUserId = dbUser.id;
+      }
+
+      const created = await createRoomInDb({
+        roomName,
+        displayName: nameCheck.sanitized,
+        mediaSource,
+        firebaseUserId,
+      });
+
+      res.status(201).json(created);
+    } catch (error) {
+      console.error('POST /api/rooms failed:', error);
+      res.status(500).json({ error: 'Could not create room. Please try again.' });
+    }
+  });
+
+  // Validate room existence before joining (rate-limited against room code brute-forcing)
+  app.get('/api/rooms/:code/info', async (req: Request, res: Response) => {
+    try {
+      const ip = getClientIp(req);
+      const limit = roomLookupLimiter.consume(ip);
+      if (!limit.allowed) {
+        res.status(429).json({
+          error: 'Too many room lookup attempts. Please wait before trying again.',
+          retryAfterMs: limit.retryAfterMs,
+        });
+        return;
+      }
+
+      const codeCheck = validateRoomCode(String(req.params['code'] || ''));
+      if (!codeCheck.valid) {
+        res.status(400).json({ error: codeCheck.error });
+        return;
+      }
+
+      const room = await getActiveRoomByCode(codeCheck.normalized);
+      if (!room) {
+        res.status(404).json({ error: 'Room not found. Double-check the 4-character code.' });
+        return;
+      }
+      if (room.expired) {
+        res.status(410).json({ error: 'This room has expired.' });
+        return;
+      }
+
+      const participants = await getRoomParticipantsInDb(room.id);
+      const onlineCount = participants.filter((p) => p.isOnline).length;
+      const host = participants.find((p) => p.isHost);
+
+      res.json({
+        roomCode: room.roomCode,
+        roomName: room.roomName,
+        mediaSource: room.mediaSource,
+        currentMediaTitle: room.currentMediaTitle,
+        hostName: host?.displayName ?? 'Host',
+        participantCount: onlineCount,
+        expiresAt: room.expiresAt.toISOString(),
+      });
+    } catch (error) {
+      console.error('GET /api/rooms/:code/info failed:', error);
+      res.status(500).json({ error: 'Could not validate room code.' });
+    }
+  });
+
+  // Join an existing room
+  app.post('/api/rooms/:code/join', optionalAuth, async (req: AuthRequest, res: Response) => {
+    try {
+      const ip = getClientIp(req);
+      const limit = roomLookupLimiter.consume(ip);
+      if (!limit.allowed) {
+        res.status(429).json({
+          error: 'Too many join attempts. Please wait a moment before trying again.',
+          retryAfterMs: limit.retryAfterMs,
+        });
+        return;
+      }
+
+      const codeCheck = validateRoomCode(String(req.params['code'] || ''));
+      if (!codeCheck.valid) {
+        res.status(400).json({ error: codeCheck.error });
+        return;
+      }
+
+      const body = req.body as { displayName?: unknown };
+      const nameCheck = validateDisplayName(
+        typeof body.displayName === 'string' ? body.displayName : '',
+      );
+      if (!nameCheck.valid) {
+        res.status(400).json({ error: nameCheck.error });
+        return;
+      }
+
+      let firebaseUserId: number | null = null;
+      if (req.user) {
+        const dbUser = await getOrCreateUser(
+          req.user.uid,
+          req.user.email ?? '',
+          typeof req.user.name === 'string' ? req.user.name : nameCheck.sanitized,
+        );
+        firebaseUserId = dbUser.id;
+      }
+
+      const result = await joinRoomInDb({
+        roomCode: codeCheck.normalized,
+        displayName: nameCheck.sanitized,
+        firebaseUserId,
+      });
+
+      if ('error' in result || !result.room) {
+        res.status(('status' in result ? result.status : undefined) ?? 400).json({
+          error: ('error' in result ? result.error : undefined) ?? 'Could not join room.',
+        });
+        return;
+      }
+
+      // Notify connected peers that a new participant joined
+      broadcastToRoom(codeCheck.normalized, {
+        type: 'participants:updated',
+        participants: result.room.participants,
+      });
+
+      res.status(200).json(result);
+    } catch (error) {
+      console.error('POST /api/rooms/:code/join failed:', error);
+      res.status(500).json({ error: 'Could not join room. Please try again.' });
+    }
+  });
+
+  // Authenticated room state fetch (for reconnect & direct session resumption)
+  app.get('/api/rooms/:code/state', async (req: Request, res: Response) => {
+    try {
+      const codeCheck = validateRoomCode(String(req.params['code'] || ''));
+      if (!codeCheck.valid) {
+        res.status(400).json({ error: codeCheck.error });
+        return;
+      }
+
+      const token = String(req.headers['x-session-token'] || '').trim();
+      if (!token) {
+        res.status(401).json({ error: 'Missing room session token.' });
+        return;
+      }
+
+      const verified = await verifyParticipantSession(codeCheck.normalized, token);
+      if (!verified) {
+        res.status(401).json({ error: 'Session is invalid or the room has expired.' });
+        return;
+      }
+
+      const grace = hostGraceTimers.get(codeCheck.normalized)?.endsAt ?? null;
+      const snapshot = await getRoomSnapshotByCode(codeCheck.normalized, grace);
+      if (!snapshot) {
+        res.status(404).json({ error: 'Room is no longer active.' });
+        return;
+      }
+
+      res.json({
+        room: snapshot,
+        participantId: verified.participant.id,
+        displayName: verified.participant.displayName,
+        isHost: verified.participant.isHost,
+        serverTime: Date.now(),
+      });
+    } catch (error) {
+      console.error('GET /api/rooms/:code/state failed:', error);
+      res.status(500).json({ error: 'Failed to load room state.' });
+    }
+  });
+
+  // Safe official YouTube oEmbed metadata proxy
+  app.get('/api/media/meta', async (req: Request, res: Response) => {
+    try {
+      const videoId = String(req.query['videoId'] || '').trim();
+      if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) {
+        res.status(400).json({ error: 'Invalid YouTube video ID.' });
+        return;
+      }
+      const meta = await fetchYouTubeOEmbed(videoId);
+      res.json(meta);
+    } catch (error) {
+      console.error('GET /api/media/meta failed:', error);
+      res.status(500).json({ error: 'Could not resolve video metadata.' });
+    }
+  });
+
+  // LRCLib synchronized lyrics proxy
+  app.get('/api/lyrics', async (req: Request, res: Response) => {
+    try {
+      const track = String(req.query['track'] || '').trim().slice(0, 140);
+      const artist = String(req.query['artist'] || '').trim().slice(0, 100);
+      const durationNum = Number(req.query['duration']);
+      const duration = Number.isFinite(durationNum) && durationNum > 0 ? durationNum : undefined;
+
+      const payload = await lookupLyricsFromLrcLib({ track, artist, duration });
+      res.json(payload);
+    } catch (error) {
+      console.error('GET /api/lyrics failed:', error);
+      res.status(500).json({
+        found: false,
+        syncType: 'none',
+        lines: [],
+        source: 'LRCLib',
+        message: 'Could not retrieve lyrics right now.',
+      });
+    }
+  });
+
+  // --- HTTP + WEBSOCKET SERVER ---
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ server, path: '/ws' });
+
+  // WebSocket heartbeat to detect silent network drops cleanly
+  const wsHeartbeatInterval = setInterval(() => {
+    for (const clients of roomSockets.values()) {
+      for (const client of clients) {
+        if (!client.isAlive) {
+          client.ws.terminate();
+          continue;
+        }
+        client.isAlive = false;
+        client.ws.ping();
+      }
+    }
+  }, 25_000);
+
+  wss.on('close', () => clearInterval(wsHeartbeatInterval));
+
+  wss.on('connection', (ws: WebSocket) => {
+    let clientCtx: ConnectedClient | null = null;
+
+    ws.on('pong', () => {
+      if (clientCtx) clientCtx.isAlive = true;
+    });
+
+    ws.on('message', async (rawData) => {
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(rawData.toString()) as Record<string, unknown>;
+      } catch {
+        sendJson(ws, { type: 'error', message: 'Malformed real-time payload.' });
+        return;
+      }
+
+      const eventType = String(msg.type || '');
+
+      // Clock synchronization ping (allowed immediately after connect)
+      if (eventType === 'clock:ping') {
+        sendJson(ws, {
+          type: 'clock:pong',
+          clientSentAt: typeof msg.clientSentAt === 'number' ? msg.clientSentAt : Date.now(),
+          serverTime: Date.now(),
+        });
+        return;
+      }
+
+      // Authenticate and subscribe to room channel
+      if (eventType === 'auth') {
+        const codeCheck = validateRoomCode(String(msg.roomCode || ''));
+        const sessionToken = String(msg.sessionToken || '').trim();
+        if (!codeCheck.valid || !sessionToken) {
+          sendJson(ws, { type: 'auth:error', message: 'Invalid room credentials.' });
+          ws.close(4001, 'Unauthorized');
+          return;
+        }
+
+        try {
+          const verified = await verifyParticipantSession(codeCheck.normalized, sessionToken);
+          if (!verified) {
+            sendJson(ws, {
+              type: 'auth:error',
+              message: 'Session expired or you were removed from this room.',
+            });
+            ws.close(4001, 'Unauthorized');
+            return;
+          }
+
+          await setParticipantOnlineStatus(verified.participant.id, true);
+
+          clientCtx = {
+            ws,
+            roomCode: verified.room.roomCode,
+            roomId: verified.room.id,
+            participantId: verified.participant.id,
+            sessionToken,
+            displayName: verified.participant.displayName,
+            isHost: verified.participant.isHost,
+            isAlive: true,
+          };
+
+          let set = roomSockets.get(clientCtx.roomCode);
+          if (!set) {
+            set = new Set<ConnectedClient>();
+            roomSockets.set(clientCtx.roomCode, set);
+          }
+          // Close any stale duplicate socket for the same participant
+          for (const existing of set) {
+            if (existing.participantId === clientCtx.participantId && existing.ws !== ws) {
+              set.delete(existing);
+              existing.ws.close(4000, 'Replaced by newer connection');
+            }
+          }
+          set.add(clientCtx);
+
+          if (clientCtx.isHost) {
+            cancelHostGraceTimer(clientCtx.roomCode);
+          }
+
+          const graceEndsAt = hostGraceTimers.get(clientCtx.roomCode)?.endsAt ?? null;
+          const snapshot = await getRoomSnapshotByCode(clientCtx.roomCode, graceEndsAt);
+          if (!snapshot) {
+            sendJson(ws, { type: 'room:closed', reason: 'Room is no longer active.' });
+            ws.close(4004, 'Room closed');
+            return;
+          }
+
+          roomSettingsCache.set(clientCtx.roomId, snapshot.settings);
+
+          sendJson(ws, {
+            type: 'room:snapshot',
+            room: snapshot,
+            selfParticipantId: clientCtx.participantId,
+            serverTime: Date.now(),
+          });
+
+          broadcastToRoom(
+            clientCtx.roomCode,
+            {
+              type: 'participants:updated',
+              participants: snapshot.participants,
+            },
+            clientCtx.participantId,
+          );
+        } catch (err) {
+          console.error('WS auth error:', err);
+          sendJson(ws, { type: 'auth:error', message: 'Unable to connect to room right now.' });
+        }
+        return;
+      }
+
+      if (!clientCtx) {
+        sendJson(ws, { type: 'error', message: 'Authenticate before sending room events.' });
+        return;
+      }
+
+      // Fast-path transient emoji reactions without hitting PostgreSQL on every tap
+      if (eventType === 'reaction:emit') {
+        const rl = reactionLimiter.consume(clientCtx.participantId);
+        if (!rl.allowed) return;
+        const cachedSettings = roomSettingsCache.get(clientCtx.roomId);
+        if (cachedSettings && !cachedSettings.allowReactions) {
+          sendJson(ws, { type: 'error', message: 'Reactions are currently disabled in this room.' });
+          return;
+        }
+        const emoji = String(msg.emoji || '');
+        if (!ALLOWED_REACTION_EMOJIS.includes(emoji as (typeof ALLOWED_REACTION_EMOJIS)[number])) {
+          return;
+        }
+        broadcastToRoom(clientCtx.roomCode, {
+          type: 'reaction:broadcast',
+          reaction: {
+            id: crypto.randomUUID(),
+            emoji,
+            authorName: clientCtx.displayName,
+            createdAt: Date.now(),
+            xOffset: Math.floor(Math.random() * 76) + 12,
+          },
+        });
+        return;
+      }
+
+      // Re-verify live DB permissions for persistent & privileged actions
+      const verified = await verifyParticipantSession(clientCtx.roomCode, clientCtx.sessionToken);
+      if (!verified) {
+        sendJson(ws, { type: 'room:closed', reason: 'Room closed or session invalidated.' });
+        ws.close(4001, 'Session invalid');
+        return;
+      }
+      clientCtx.isHost = verified.participant.isHost;
+
+      try {
+        switch (eventType) {
+          case 'playback:update': {
+            if (!verified.participant.isHost) {
+              sendJson(ws, {
+                type: 'error',
+                message: 'Only the room host can control shared playback.',
+              });
+              return;
+            }
+
+            const rl = playbackCommandLimiter.consume(clientCtx.participantId);
+            if (!rl.allowed) return;
+
+            const validStates: PlaybackStatus[] = ['idle', 'playing', 'paused', 'buffering', 'ended'];
+            const nextState = validStates.includes(msg.state as PlaybackStatus)
+              ? (msg.state as PlaybackStatus)
+              : undefined;
+            const nextSource: MediaSource | undefined =
+              msg.mediaSource === 'youtube' || msg.mediaSource === 'youtube_music'
+                ? msg.mediaSource
+                : undefined;
+
+            const rawVideoId = msg.videoId === null ? null : typeof msg.videoId === 'string' ? msg.videoId : undefined;
+            if (rawVideoId && !/^[A-Za-z0-9_-]{11}$/.test(rawVideoId)) {
+              sendJson(ws, { type: 'error', message: 'Invalid YouTube video ID.' });
+              return;
+            }
+
+            const rawPlaylistId =
+              msg.playlistId === null
+                ? null
+                : typeof msg.playlistId === 'string'
+                  ? msg.playlistId
+                  : undefined;
+            if (rawPlaylistId && !/^[A-Za-z0-9_-]{10,64}$/.test(rawPlaylistId)) {
+              sendJson(ws, { type: 'error', message: 'Invalid YouTube playlist ID.' });
+              return;
+            }
+
+            const pos =
+              typeof msg.position === 'number' && Number.isFinite(msg.position)
+                ? Math.max(0, msg.position)
+                : undefined;
+            const rate =
+              typeof msg.playbackRate === 'number' &&
+              Number.isFinite(msg.playbackRate) &&
+              msg.playbackRate >= 0.25 &&
+              msg.playbackRate <= 2
+                ? msg.playbackRate
+                : undefined;
+            const dur =
+              typeof msg.duration === 'number' && Number.isFinite(msg.duration) && msg.duration >= 0
+                ? msg.duration
+                : msg.duration === null
+                  ? null
+                  : undefined;
+
+            let playlist: PlaylistItem[] | undefined;
+            if (Array.isArray(msg.playlist)) {
+              playlist = msg.playlist.slice(0, 100).map((item) => {
+                const it = item as Partial<PlaylistItem>;
+                return {
+                  id: typeof it.id === 'string' ? it.id : crypto.randomUUID(),
+                  videoId: typeof it.videoId === 'string' ? it.videoId : '',
+                  title: typeof it.title === 'string' ? it.title.slice(0, 140) : 'Untitled Video',
+                  author: typeof it.author === 'string' ? it.author.slice(0, 80) : 'YouTube',
+                  source: (it.source === 'youtube_music' ? 'youtube_music' : 'youtube') as MediaSource,
+                  addedBy: typeof it.addedBy === 'string' ? it.addedBy.slice(0, 28) : clientCtx!.displayName,
+                  duration: typeof it.duration === 'number' ? it.duration : null,
+                };
+              }).filter((it) => /^[A-Za-z0-9_-]{11}$/.test(it.videoId));
+            }
+
+            const playlistIndex =
+              typeof msg.playlistIndex === 'number' && Number.isInteger(msg.playlistIndex) && msg.playlistIndex >= 0
+                ? msg.playlistIndex
+                : undefined;
+
+            const updatedPlayback = await updateRoomPlaybackInDb(clientCtx.roomId, {
+              mediaSource: nextSource,
+              currentMediaId: rawVideoId,
+              currentPlaylistId: rawPlaylistId,
+              currentMediaTitle:
+                msg.title === null
+                  ? null
+                  : typeof msg.title === 'string'
+                    ? msg.title.slice(0, 160)
+                    : undefined,
+              currentMediaAuthor:
+                msg.author === null
+                  ? null
+                  : typeof msg.author === 'string'
+                    ? msg.author.slice(0, 100)
+                    : undefined,
+              currentMediaDuration: dur,
+              currentPosition: pos,
+              playbackState: nextState,
+              playbackRate: rate,
+              playlistData: playlist,
+              playlistIndex,
+            });
+
+            if (updatedPlayback) {
+              // If media videoId changed, also fetch persistent comments for that video in this room
+              const mediaChanged =
+                rawVideoId !== undefined && rawVideoId !== verified.room.currentMediaId;
+              const mediaComments =
+                mediaChanged && updatedPlayback.videoId
+                  ? await getCommentsForMediaInDb(clientCtx.roomId, updatedPlayback.videoId)
+                  : undefined;
+
+              broadcastToRoom(clientCtx.roomCode, {
+                type: 'playback:state',
+                playback: updatedPlayback,
+                ...(mediaComments !== undefined ? { comments: mediaComments } : {}),
+              });
+            }
+            break;
+          }
+
+          case 'chat:send': {
+            const rl = chatLimiter.consume(clientCtx.participantId);
+            if (!rl.allowed) {
+              sendJson(ws, { type: 'error', message: 'You are sending messages too fast.' });
+              return;
+            }
+            if (verified.participant.isMuted) {
+              sendJson(ws, { type: 'error', message: 'You have been muted by the room host.' });
+              return;
+            }
+
+            const cachedSettings = roomSettingsCache.get(clientCtx.roomId);
+            if (cachedSettings && !cachedSettings.allowChat && !verified.participant.isHost) {
+              sendJson(ws, { type: 'error', message: 'Chat is currently disabled by the host.' });
+              return;
+            }
+
+            const textCheck = validateMessageText(typeof msg.message === 'string' ? msg.message : '', 500);
+            if (!textCheck.valid) {
+              sendJson(ws, { type: 'error', message: textCheck.error });
+              return;
+            }
+
+            const created = await insertChatMessageInDb({
+              roomId: clientCtx.roomId,
+              participantId: clientCtx.participantId,
+              authorName: verified.participant.displayName,
+              message: textCheck.sanitized,
+              replyToId: typeof msg.replyToId === 'string' ? msg.replyToId.slice(0, 64) : null,
+              replyToAuthor:
+                typeof msg.replyToAuthor === 'string' ? msg.replyToAuthor.slice(0, 28) : null,
+              replyToExcerpt:
+                typeof msg.replyToExcerpt === 'string' ? msg.replyToExcerpt.slice(0, 100) : null,
+            });
+
+            broadcastToRoom(clientCtx.roomCode, {
+              type: 'chat:message',
+              message: created,
+            });
+            break;
+          }
+
+          case 'chat:clear': {
+            if (!verified.participant.isHost) {
+              sendJson(ws, { type: 'error', message: 'Only the host can clear room chat.' });
+              return;
+            }
+            await clearRoomChatInDb(clientCtx.roomId);
+            broadcastToRoom(clientCtx.roomCode, { type: 'chat:cleared' });
+            break;
+          }
+
+          case 'comment:create': {
+            const rl = commentLimiter.consume(clientCtx.participantId);
+            if (!rl.allowed) {
+              sendJson(ws, { type: 'error', message: 'Please wait before adding another video comment.' });
+              return;
+            }
+            if (verified.participant.isMuted) {
+              sendJson(ws, { type: 'error', message: 'You have been muted by the room host.' });
+              return;
+            }
+
+            const mediaId =
+              typeof msg.mediaId === 'string' && /^[A-Za-z0-9_-]{11}$/.test(msg.mediaId)
+                ? msg.mediaId
+                : verified.room.currentMediaId;
+            if (!mediaId) {
+              sendJson(ws, { type: 'error', message: 'Load a video before adding a timestamped comment.' });
+              return;
+            }
+
+            const videoTimestamp =
+              typeof msg.videoTimestamp === 'number' && Number.isFinite(msg.videoTimestamp)
+                ? Math.max(0, msg.videoTimestamp)
+                : verified.room.currentPosition;
+
+            const textCheck = validateMessageText(typeof msg.message === 'string' ? msg.message : '', 320);
+            if (!textCheck.valid) {
+              sendJson(ws, { type: 'error', message: textCheck.error });
+              return;
+            }
+
+            const created = await insertVideoCommentInDb({
+              roomId: clientCtx.roomId,
+              participantId: clientCtx.participantId,
+              authorName: verified.participant.displayName,
+              mediaId,
+              videoTimestamp,
+              message: textCheck.sanitized,
+            });
+
+            broadcastToRoom(clientCtx.roomCode, {
+              type: 'comment:created',
+              comment: created,
+            });
+            break;
+          }
+
+          case 'request:host': {
+            const cachedSettings = roomSettingsCache.get(clientCtx.roomId);
+            if (cachedSettings && !cachedSettings.allowParticipantRequests) {
+              sendJson(ws, { type: 'error', message: 'Host requests are disabled in room settings.' });
+              return;
+            }
+            const reqType = msg.requestType;
+            if (reqType !== 'seek' && reqType !== 'toggle_play' && reqType !== 'queue_add') return;
+
+            let note = typeof msg.note === 'string' ? msg.note.slice(0, 120) : undefined;
+            if (reqType === 'queue_add' && typeof msg.url === 'string') {
+              const parsed = parseYouTubeUrl(
+                msg.url,
+                (verified.room.mediaSource as MediaSource) || 'youtube',
+              );
+              if (!parsed.valid) {
+                sendJson(ws, { type: 'error', message: parsed.error || 'Unsupported link.' });
+                return;
+              }
+              note = msg.url.slice(0, 160);
+            }
+
+            sendToHost(clientCtx.roomCode, {
+              type: 'host:request',
+              request: {
+                id: crypto.randomUUID(),
+                type: reqType,
+                fromParticipantId: clientCtx.participantId,
+                fromName: verified.participant.displayName,
+                timestamp: typeof msg.timestamp === 'number' ? Math.max(0, msg.timestamp) : undefined,
+                note,
+                createdAt: Date.now(),
+              },
+            });
+            sendJson(ws, { type: 'info', message: 'Request sent to the host.' });
+            break;
+          }
+
+          case 'host:transfer': {
+            if (!verified.participant.isHost) {
+              sendJson(ws, { type: 'error', message: 'Only the current host can transfer host rights.' });
+              return;
+            }
+            const targetId = String(msg.targetParticipantId || '');
+            if (!targetId || targetId === clientCtx.participantId) return;
+
+            const ok = await transferHostInDb(clientCtx.roomId, targetId);
+            if (!ok) {
+              sendJson(ws, { type: 'error', message: 'Target participant not found.' });
+              return;
+            }
+
+            const clients = roomSockets.get(clientCtx.roomCode);
+            let newHostName = 'Host';
+            if (clients) {
+              for (const c of clients) {
+                c.isHost = c.participantId === targetId;
+                if (c.isHost) newHostName = c.displayName;
+              }
+            }
+
+            const participants = await getRoomParticipantsInDb(clientCtx.roomId);
+            const foundTarget = participants.find((p) => p.id === targetId);
+            if (foundTarget) newHostName = foundTarget.displayName;
+
+            broadcastToRoom(clientCtx.roomCode, {
+              type: 'room:host_changed',
+              newHostParticipantId: targetId,
+              newHostName,
+              reason: 'manual',
+              participants,
+            });
+            break;
+          }
+
+          case 'participant:mute': {
+            if (!verified.participant.isHost) {
+              sendJson(ws, { type: 'error', message: 'Only the host can mute participants.' });
+              return;
+            }
+            const targetId = String(msg.targetParticipantId || '');
+            const muted = Boolean(msg.isMuted);
+            await setParticipantMutedInDb(clientCtx.roomId, targetId, muted);
+            const participants = await getRoomParticipantsInDb(clientCtx.roomId);
+            broadcastToRoom(clientCtx.roomCode, { type: 'participants:updated', participants });
+            break;
+          }
+
+          case 'participant:kick': {
+            if (!verified.participant.isHost) {
+              sendJson(ws, { type: 'error', message: 'Only the host can remove participants.' });
+              return;
+            }
+            const targetId = String(msg.targetParticipantId || '');
+            const removed = await removeParticipantInDb(clientCtx.roomId, targetId);
+            if (removed) {
+              const clients = roomSockets.get(clientCtx.roomCode);
+              if (clients) {
+                for (const c of clients) {
+                  if (c.participantId === targetId) {
+                    sendJson(c.ws, {
+                      type: 'participant:kicked',
+                      message: 'You were removed from the room by the host.',
+                    });
+                    c.ws.close(4003, 'Removed by host');
+                    clients.delete(c);
+                  }
+                }
+              }
+              const participants = await getRoomParticipantsInDb(clientCtx.roomId);
+              broadcastToRoom(clientCtx.roomCode, { type: 'participants:updated', participants });
+            }
+            break;
+          }
+
+          case 'settings:update': {
+            if (!verified.participant.isHost) {
+              sendJson(ws, { type: 'error', message: 'Only the host can change room settings.' });
+              return;
+            }
+            const patch: Record<string, unknown> = {};
+            if (typeof msg.allowChat === 'boolean') patch.allowChat = msg.allowChat;
+            if (typeof msg.allowReactions === 'boolean') patch.allowReactions = msg.allowReactions;
+            if (typeof msg.allowParticipantRequests === 'boolean') {
+              patch.allowParticipantRequests = msg.allowParticipantRequests;
+            }
+            if (typeof msg.lyricsEnabled === 'boolean') patch.lyricsEnabled = msg.lyricsEnabled;
+            if (msg.defaultCaptionLang === null || msg.defaultCaptionLang === '') {
+              patch.defaultCaptionLang = null;
+            } else if (
+              typeof msg.defaultCaptionLang === 'string' &&
+              /^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})*$/.test(msg.defaultCaptionLang.trim())
+            ) {
+              patch.defaultCaptionLang = msg.defaultCaptionLang.trim().slice(0, 16);
+            }
+            if (typeof msg.maxParticipants === 'number') {
+              patch.maxParticipants = Math.round(msg.maxParticipants);
+            }
+            if (msg.roomVisibility === 'code_only' || msg.roomVisibility === 'unlisted') {
+              patch.roomVisibility = msg.roomVisibility;
+            }
+            if (typeof msg.roomName === 'string' && msg.roomName.trim()) {
+              patch.roomName = validateRoomName(msg.roomName);
+            }
+
+            const updated = await updateRoomSettingsInDb(clientCtx.roomId, patch);
+            roomSettingsCache.set(clientCtx.roomId, updated.settings);
+            broadcastToRoom(clientCtx.roomCode, {
+              type: 'settings:updated',
+              settings: updated.settings,
+              ...(updated.roomName ? { roomName: updated.roomName } : {}),
+            });
+            break;
+          }
+
+          case 'room:close': {
+            if (!verified.participant.isHost) {
+              sendJson(ws, { type: 'error', message: 'Only the host can close the room.' });
+              return;
+            }
+            cancelHostGraceTimer(clientCtx.roomCode);
+            roomSettingsCache.delete(clientCtx.roomId);
+            await closeRoomInDb(clientCtx.roomId);
+            broadcastToRoom(clientCtx.roomCode, {
+              type: 'room:closed',
+              reason: 'The host ended this SyncRoom session.',
+            });
+            const clients = roomSockets.get(clientCtx.roomCode);
+            if (clients) {
+              for (const c of clients) {
+                c.ws.close(4004, 'Room closed');
+              }
+              roomSockets.delete(clientCtx.roomCode);
+            }
+            break;
+          }
+
+          default:
+            break;
+        }
+      } catch (error) {
+        console.error(`WS handler error (${eventType}):`, error);
+        sendJson(ws, { type: 'error', message: 'An error occurred processing that action.' });
+      }
+    });
+
+    ws.on('close', async () => {
+      if (!clientCtx) return;
+      const { roomCode, roomId, participantId, isHost } = clientCtx;
+      const set = roomSockets.get(roomCode);
+      if (set) {
+        set.delete(clientCtx);
+        if (set.size === 0) {
+          roomSockets.delete(roomCode);
+        }
+      }
+
+      await setParticipantOnlineStatus(participantId, false);
+      try {
+        const participants = await getRoomParticipantsInDb(roomId);
+        broadcastToRoom(roomCode, { type: 'participants:updated', participants });
+
+        if (isHost && roomSockets.has(roomCode) && (roomSockets.get(roomCode)?.size ?? 0) > 0) {
+          scheduleHostGraceTimer(roomCode, roomId, participantId);
+        }
+      } catch {
+        // Ignore if room was already closed/deleted
+      }
+    });
+  });
+
+  // --- VITE / STATIC FRONTEND SERVING ---
+  if (process.env['NODE_ENV'] === 'production') {
+    const distPath = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  } else {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  }
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`SyncRoom server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Fatal server startup error:', err);
+  process.exit(1);
+});

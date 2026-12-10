@@ -1,0 +1,6 @@
+{
+  "name": "SyncRoom",
+  "description": "Real-time collaborative YouTube watch party and YouTube Music listening platform with synchronized playback, live chat, timestamped comments, emoji reactions, and synced lyrics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
