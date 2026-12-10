@@ -9,7 +9,7 @@ export interface ParsedMediaUrl {
 }
 
 const VIDEO_ID_REGEX = /^[A-Za-z0-9_-]{11}$/;
-const PLAYLIST_ID_REGEX = /^[A-Za-z0-9_-]{10,64}$/;
+const PLAYLIST_ID_REGEX = /^[A-Za-z0-9_-]{10,80}$/;
 
 const YOUTUBE_HOSTS = new Set([
   'youtube.com',
@@ -85,21 +85,12 @@ export function parseYouTubeUrl(rawInput: string, selectedSource: MediaSource): 
       playlistId: null,
       error:
         selectedSource === 'youtube_music'
-          ? 'Unsupported link. Please paste a music.youtube.com track or playlist link.'
+          ? 'Unsupported link. Please paste a music.youtube.com song, album, or playlist link.'
           : 'Unsupported URL. Please paste a youtube.com or youtu.be video or playlist link.',
     };
   }
 
-  // Respect explicit source selector, while gently warning if user pasted a mismatched host
-  if (selectedSource === 'youtube_music' && !isMusicHost && !isStandardHost) {
-    return {
-      valid: false,
-      source: selectedSource,
-      videoId: null,
-      playlistId: null,
-      error: 'Please enter a valid YouTube Music link (music.youtube.com).',
-    };
-  }
+  const resolvedSource: MediaSource = isMusicHost ? 'youtube_music' : selectedSource;
 
   let videoId: string | null = null;
   let playlistId: string | null = null;
@@ -129,6 +120,17 @@ export function parseYouTubeUrl(rawInput: string, selectedSource: MediaSource): 
         VIDEO_ID_REGEX.test(segments[1])
       ) {
         videoId = segments[1];
+      } else if (
+        !playlistId &&
+        segments[0] === 'browse' &&
+        segments[1] &&
+        segments[1].startsWith('VL')
+      ) {
+        // YouTube Music browser URLs for playlists/albums use /browse/VL<playlistId>
+        const stripped = segments[1].slice(2);
+        if (PLAYLIST_ID_REGEX.test(stripped)) {
+          playlistId = stripped;
+        }
       }
     }
   }
@@ -136,19 +138,19 @@ export function parseYouTubeUrl(rawInput: string, selectedSource: MediaSource): 
   if (!videoId && !playlistId) {
     return {
       valid: false,
-      source: selectedSource,
+      source: resolvedSource,
       videoId: null,
       playlistId: null,
       error:
-        selectedSource === 'youtube_music'
-          ? 'Could not find a valid track or playlist ID in this YouTube Music link.'
+        resolvedSource === 'youtube_music'
+          ? 'Could not find a valid track, album, or playlist ID in this YouTube Music link.'
           : 'Could not find a valid video or playlist ID in this YouTube link.',
     };
   }
 
   return {
     valid: true,
-    source: selectedSource,
+    source: resolvedSource,
     videoId,
     playlistId,
   };

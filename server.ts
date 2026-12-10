@@ -651,7 +651,7 @@ async function startServer() {
                 : typeof msg.playlistId === 'string'
                   ? msg.playlistId
                   : undefined;
-            if (rawPlaylistId && !/^[A-Za-z0-9_-]{10,64}$/.test(rawPlaylistId)) {
+            if (rawPlaylistId && !/^[A-Za-z0-9_-]{10,80}$/.test(rawPlaylistId)) {
               sendJson(ws, { type: 'error', message: 'Invalid YouTube playlist ID.' });
               return;
             }

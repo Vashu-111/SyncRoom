@@ -122,7 +122,7 @@ const LyricLineRow = memo(function LyricLineRow({
     );
   }
 
-  const showTrueWordHighlight = isActive && line.isWordSynced && line.words.length > 0;
+  const showWordHighlight = isActive && line.words.length > 0;
 
   return (
     <div
@@ -157,7 +157,7 @@ const LyricLineRow = memo(function LyricLineRow({
         transform: isActive ? 'translateX(2px)' : 'translateX(0)',
       }}
     >
-      {showTrueWordHighlight ? (
+      {showWordHighlight ? (
         <span className="inline-flex flex-wrap gap-x-[0.3em] gap-y-0.5">
           {line.words.map((word, wIdx) => {
             const isCurrentWord = wIdx === activeWordIndex;
@@ -165,7 +165,7 @@ const LyricLineRow = memo(function LyricLineRow({
             return (
               <span
                 key={`${wIdx}-${word.startTime}`}
-                className="transition-colors duration-150"
+                className="transition-colors duration-100"
                 style={{
                   color: isCurrentWord
                     ? 'var(--brand-accent)'
@@ -373,7 +373,7 @@ export function LyricsPanel({
     : lyrics?.found && lyrics.syncType === 'word'
       ? 'Word-synced · LRCLib'
       : lyrics?.found && lyrics.syncType === 'line'
-        ? 'Line-synced · LRCLib'
+        ? 'Word-synced (estimated) · LRCLib'
         : lyrics?.found && lyrics.syncType === 'plain'
           ? 'Plain lyrics · LRCLib'
           : 'Synchronized Lyrics';

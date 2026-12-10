@@ -56,8 +56,53 @@ function parseTimestampToken(minStr: string, secStr: string): number {
 }
 
 /**
+ * Builds approximate average word-by-word timings across a line-synced LRC line.
+ * Weights each word gently by character length + punctuation breath pauses, and
+ * caps vocal duration across long instrumental breaks so words stay naturally paced.
+ */
+function buildEstimatedWords(
+  text: string,
+  lineStart: number,
+  lineEnd: number,
+): LyricsWordToken[] {
+  const rawTokens = text.split(/\s+/).filter(Boolean);
+  if (rawTokens.length === 0) return [];
+
+  const rawSpan = Math.max(0.35, lineEnd - lineStart);
+  // Prevent a lyric line before a long instrumental gap from stretching unnaturally slowly
+  const maxNaturalVocalSpan = Math.max(1.4, rawTokens.length * 0.55 + 0.65);
+  const vocalSpan = Math.min(rawSpan * 0.94, maxNaturalVocalSpan);
+
+  const weights = rawTokens.map((token) => {
+    const cleanLen = token.replace(/[^a-zA-Z0-9\u00C0-\u024F\u0400-\u04FF\u0900-\u097F\u3040-\u30FF\u4E00-\u9FFF]/g, '').length;
+    const baseWeight = Math.max(1.5, cleanLen) + 1.4;
+    const pauseBonus = /[,;:—–-]$/.test(token) ? 1.2 : /[.!?…]$/.test(token) ? 1.8 : 0;
+    return baseWeight + pauseBonus;
+  });
+
+  const totalWeight = weights.reduce((acc, w) => acc + w, 0) || 1;
+  const words: LyricsWordToken[] = [];
+  let cursor = lineStart;
+
+  for (let i = 0; i < rawTokens.length; i++) {
+    const slice = (weights[i] / totalWeight) * vocalSpan;
+    const startTime = cursor;
+    const endTime = i === rawTokens.length - 1 ? lineStart + vocalSpan : cursor + slice;
+    words.push({
+      text: rawTokens[i],
+      startTime,
+      endTime: Math.max(startTime + 0.06, endTime),
+    });
+    cursor = endTime;
+  }
+
+  return words;
+}
+
+/**
  * Parses standard LRC ([mm:ss.xx] text) and Enhanced LRC word tags (<mm:ss.xx>word).
- * Does not invent synthetic word timestamps when only line timestamps exist.
+ * Uses authentic word timestamps when present, and falls back to approximate average
+ * word timings for standard line-synced tracks.
  */
 export function parseSyncedLrc(rawLrc: string, trackDuration?: number): {
   lines: LyricsLine[];
@@ -131,7 +176,7 @@ export function parseSyncedLrc(rawLrc: string, trackDuration?: number): {
         time: current.time,
         endTime,
         text: cleanText,
-        words: [],
+        words: buildEstimatedWords(cleanText, current.time, endTime),
         isWordSynced: false,
       });
     }

@@ -9,6 +9,8 @@ interface UseLyricsParams {
   duration: number | null;
   currentTime: number;
   offsetMs: number;
+  isPlaying?: boolean;
+  playbackRate?: number;
 }
 
 /**
@@ -41,11 +43,41 @@ export function useLyrics({
   duration,
   currentTime,
   offsetMs,
+  isPlaying = false,
+  playbackRate = 1,
 }: UseLyricsParams) {
   const [lyrics, setLyrics] = useState<LyricsPayload | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const [smoothTime, setSmoothTime] = useState<number>(currentTime);
   const requestSeqRef = useRef<number>(0);
+  const anchorRef = useRef<{ time: number; atMs: number }>({
+    time: currentTime,
+    atMs: typeof performance !== 'undefined' ? performance.now() : Date.now(),
+  });
+
+  // Re-anchor smooth lyrics clock whenever player reports a new currentTime
+  useEffect(() => {
+    anchorRef.current = {
+      time: currentTime,
+      atMs: typeof performance !== 'undefined' ? performance.now() : Date.now(),
+    };
+    setSmoothTime(currentTime);
+  }, [currentTime]);
+
+  const hasSyncedLines = Boolean(lyrics?.found && lyrics.lines.length > 0);
+
+  // Smooth ~75ms interpolation between player polls so fast word-by-word highlights never skip short words
+  useEffect(() => {
+    if (!enabled || !isPlaying || !hasSyncedLines) return;
+    const rate = Number.isFinite(playbackRate) && playbackRate > 0 ? playbackRate : 1;
+    const timer = window.setInterval(() => {
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const elapsedSec = Math.min(0.45, Math.max(0, (now - anchorRef.current.atMs) / 1000));
+      setSmoothTime(anchorRef.current.time + elapsedSec * rate);
+    }, 75);
+    return () => window.clearInterval(timer);
+  }, [enabled, isPlaying, hasSyncedLines, playbackRate]);
 
   const loadLyrics = useCallback(
     async (overrideTrack?: string, overrideArtist?: string) => {
@@ -106,7 +138,7 @@ export function useLyrics({
   }, [enabled, trackTitle, artistName, loadLyrics]);
 
   // Adjusted playback position in seconds applying user's sync offset (-2500ms to +2500ms)
-  const effectiveTime = Math.max(0, currentTime + offsetMs / 1000);
+  const effectiveTime = Math.max(0, smoothTime + offsetMs / 1000);
 
   const activeIndices = useMemo(() => {
     if (!lyrics || !lyrics.found || lyrics.lines.length === 0) {
@@ -119,8 +151,7 @@ export function useLyrics({
     }
 
     const activeLine = lyrics.lines[lineIndex];
-    // Strictly use word-level indices ONLY when authentic Enhanced LRC word timing exists
-    if (!activeLine.isWordSynced || activeLine.words.length === 0) {
+    if (activeLine.words.length === 0) {
       return { lineIndex, wordIndex: -1 };
     }
 
@@ -131,6 +162,12 @@ export function useLyrics({
       } else {
         break;
       }
+    }
+
+    // Once past the final word's endTime (e.g. during an instrumental pause), mark all words spoken
+    const lastWord = activeLine.words[activeLine.words.length - 1];
+    if (lastWord && effectiveTime > lastWord.endTime + 0.12) {
+      wordIndex = activeLine.words.length;
     }
 
     return { lineIndex, wordIndex };

@@ -26,7 +26,9 @@ export function PlaylistQueuePanel({
   onPlayPrev,
   onPlayNext,
   onFocusAddUrl,
+  mediaSource,
 }: PlaylistQueuePanelProps) {
+  const isMusic = mediaSource === 'youtube_music';
   const hasPrev = playlist.length > 1 && playlistIndex > 0;
   const hasNext = playlist.length > 1 && playlistIndex < playlist.length - 1;
 
@@ -35,7 +37,15 @@ export function PlaylistQueuePanel({
       {/* Compact Queue Header Bar */}
       <div className="px-4 py-2.5 border-b sr-divider flex items-center justify-between gap-2 shrink-0">
         <span className="text-xs text-[var(--sr-text-muted)] font-mono tabular-nums">
-          {playlist.length} {playlist.length === 1 ? 'item' : 'items'} queued
+          {playlist.length}{' '}
+          {isMusic
+            ? playlist.length === 1
+              ? 'track'
+              : 'tracks'
+            : playlist.length === 1
+              ? 'item'
+              : 'items'}{' '}
+          queued
         </span>
 
         <div className="flex items-center gap-1 shrink-0">
@@ -45,8 +55,8 @@ export function PlaylistQueuePanel({
                 type="button"
                 onClick={onPlayPrev}
                 disabled={!hasPrev && !currentPlaylistId}
-                title="Previous item"
-                aria-label="Previous item"
+                title={isMusic ? 'Previous track' : 'Previous item'}
+                aria-label={isMusic ? 'Previous track' : 'Previous item'}
                 className="sr-btn-ghost h-7 w-7 flex items-center justify-center disabled:opacity-35"
               >
                 <SkipBack className="w-3.5 h-3.5" />
@@ -55,8 +65,8 @@ export function PlaylistQueuePanel({
                 type="button"
                 onClick={onPlayNext}
                 disabled={!hasNext && !currentPlaylistId}
-                title="Next item"
-                aria-label="Next item"
+                title={isMusic ? 'Next track' : 'Next item'}
+                aria-label={isMusic ? 'Next track' : 'Next item'}
                 className="sr-btn-ghost h-7 w-7 flex items-center justify-center disabled:opacity-35"
               >
                 <SkipForward className="w-3.5 h-3.5" />
@@ -70,7 +80,7 @@ export function PlaylistQueuePanel({
               className="sr-btn-secondary h-7 px-2.5 text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap"
             >
               <Plus className="w-3 h-3" />
-              Add link
+              {isMusic ? 'Add track / playlist' : 'Add link'}
             </button>
           )}
         </div>
@@ -81,10 +91,17 @@ export function PlaylistQueuePanel({
           className="px-4 py-2 border-b sr-divider text-xs text-[var(--sr-text-secondary)] flex items-center justify-between gap-2 shrink-0"
           style={{ backgroundColor: 'var(--sr-surface-2)' }}
         >
-          <span className="truncate">
-            YouTube Playlist:{' '}
-            <span className="font-mono font-semibold text-[var(--sr-text)]">
-              {currentPlaylistId}
+          <span className="truncate inline-flex items-center gap-1.5">
+            {isMusic ? (
+              <Music2 className="w-3.5 h-3.5 text-[var(--brand-accent)] shrink-0" />
+            ) : (
+              <ListMusic className="w-3.5 h-3.5 text-[var(--brand-accent)] shrink-0" />
+            )}
+            <span className="truncate">
+              {isMusic ? 'YouTube Music Playlist' : 'YouTube Playlist'}:{' '}
+              <span className="font-mono font-semibold text-[var(--sr-text)]">
+                {currentPlaylistId}
+              </span>
             </span>
           </span>
         </div>
@@ -93,11 +110,15 @@ export function PlaylistQueuePanel({
       {playlist.length === 0 ? (
         <div className="flex-1 flex flex-col items-center justify-center text-center px-6 py-10">
           <ListMusic className="w-5 h-5 text-[var(--sr-text-muted)] mb-2" />
-          <p className="text-sm font-semibold text-[var(--sr-text)]">Queue is empty</p>
-          <p className="text-xs text-[var(--sr-text-muted)] mt-1 max-w-[230px] leading-relaxed">
+          <p className="text-sm font-semibold text-[var(--sr-text)]">
+            {isMusic ? 'Music queue is empty' : 'Queue is empty'}
+          </p>
+          <p className="text-xs text-[var(--sr-text-muted)] mt-1 max-w-[240px] leading-relaxed">
             {isHost
-              ? 'Paste YouTube or YouTube Music links in the bar below the player to queue tracks.'
-              : 'Items queued by the host will appear here in playback order.'}
+              ? isMusic
+                ? 'Paste any YouTube Music song, album, or playlist link below the player to load or queue tracks.'
+                : 'Paste YouTube or YouTube Music video, song, or playlist links below the player to queue them.'
+              : 'Tracks and playlists queued by the host will appear here in playback order.'}
           </p>
         </div>
       ) : (

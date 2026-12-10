@@ -18,6 +18,8 @@ import {
   Repeat,
   RotateCcw,
   Settings,
+  SkipBack,
+  SkipForward,
   SlidersHorizontal,
   Users,
   Video,
@@ -157,15 +159,27 @@ export function WatchRoomPage({
     return () => window.clearInterval(timer);
   }, [room?.hostGraceEndsAt]);
 
+  const pendingPlaylistStartVideoIdRef = useRef<string | null>(null);
+  const playlistHydrationRunRef = useRef<number>(0);
+
   const handlePlayQueueIndex = useCallback(
     (index: number) => {
       if (!room || !isHost) return;
       const item = room.playback.playlist[index];
       if (!item) return;
+      const keepNativePlaylist =
+        Boolean(room.playback.playlistId) && item.id.startsWith(`${room.playback.playlistId}-`);
+      if (keepNativePlaylist && playerRef.current) {
+        try {
+          playerRef.current.playVideoAt(index);
+        } catch {
+          // ignore
+        }
+      }
       publishPlaybackUpdate({
         mediaSource: item.source,
         videoId: item.videoId,
-        playlistId: null,
+        playlistId: keepNativePlaylist ? room.playback.playlistId : null,
         title: item.title,
         author: item.author,
         duration: item.duration ?? null,
@@ -175,6 +189,82 @@ export function WatchRoomPage({
       });
     },
     [room, isHost, publishPlaybackUpdate],
+  );
+
+  const handleNativePlaylistLoaded = useCallback(
+    (playlistId: string, videoIds: string[], currentIndex: number) => {
+      if (!room || !isHost) return;
+      const runId = ++playlistHydrationRunRef.current;
+      const cappedIds = videoIds.slice(0, 50);
+      const source = room.playback.mediaSource;
+      const authorFallback = source === 'youtube_music' ? 'YouTube Music' : 'YouTube';
+      const addedBy = selfParticipant?.displayName ?? 'Host';
+
+      // If the user linked a specific song inside a playlist (watch?v=XYZ&list=PL...), jump straight to it
+      let effectiveIndex = Math.max(0, Math.min(cappedIds.length - 1, currentIndex));
+      const targetVid = pendingPlaylistStartVideoIdRef.current;
+      pendingPlaylistStartVideoIdRef.current = null;
+      if (targetVid) {
+        const foundIdx = cappedIds.indexOf(targetVid);
+        if (foundIdx >= 0 && foundIdx !== effectiveIndex) {
+          effectiveIndex = foundIdx;
+          try {
+            playerRef.current?.playVideoAt(foundIdx);
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      const activeVideoData = playerRef.current?.getVideoData?.();
+      const initialItems: PlaylistItem[] = cappedIds.map((vid, idx) => {
+        const isCurrent = idx === effectiveIndex && activeVideoData?.video_id === vid;
+        return {
+          id: `${playlistId}-${idx}-${vid}`,
+          videoId: vid,
+          title: isCurrent && activeVideoData?.title ? activeVideoData.title : `Track ${idx + 1}`,
+          author: isCurrent && activeVideoData?.author ? activeVideoData.author : authorFallback,
+          source,
+          addedBy,
+        };
+      });
+
+      publishPlaybackUpdate({
+        playlist: initialItems,
+        playlistIndex: effectiveIndex,
+      });
+
+      // Hydrate real song/video titles and artists via official YouTube oEmbed in small batches
+      void (async () => {
+        const hydrated = [...initialItems];
+        const BATCH_SIZE = 4;
+        for (let i = 0; i < hydrated.length; i += BATCH_SIZE) {
+          if (playlistHydrationRunRef.current !== runId) return;
+          const slice = hydrated.slice(i, i + BATCH_SIZE);
+          await Promise.all(
+            slice.map(async (item, offset) => {
+              const targetIdx = i + offset;
+              try {
+                const meta = await fetchVideoMetadata(item.videoId);
+                hydrated[targetIdx] = {
+                  ...hydrated[targetIdx],
+                  title: meta.title || hydrated[targetIdx].title,
+                  author: meta.author || hydrated[targetIdx].author,
+                };
+              } catch {
+                // Keep fallback label if oEmbed fails for an item
+              }
+            }),
+          );
+          if (playlistHydrationRunRef.current !== runId) return;
+          // Push progressive updates after the first batch, every 12 tracks, and at completion
+          if (i === 0 || i % 12 === 0 || i + BATCH_SIZE >= hydrated.length) {
+            publishPlaybackUpdate({ playlist: [...hydrated] });
+          }
+        }
+      })();
+    },
+    [room, isHost, selfParticipant?.displayName, publishPlaybackUpdate],
   );
 
   const handleMediaAdvance = useCallback(() => {
@@ -190,6 +280,10 @@ export function WatchRoomPage({
         position: 0,
         state: 'playing',
       });
+      return;
+    }
+    // Native YouTube / YouTube Music playlists advance tracks automatically inside the official player
+    if (room.playback.playlistId) {
       return;
     }
     const nextIdx = room.playback.playlistIndex + 1;
@@ -219,6 +313,7 @@ export function WatchRoomPage({
     autoSyncDrift: preferences.autoSyncDrift,
     publishPlaybackUpdate,
     onMediaAdvance: handleMediaAdvance,
+    onNativePlaylistLoaded: handleNativePlaylistLoaded,
   });
 
   // Independent Video Subtitles controller (strictly separate from Music Lyrics)
@@ -257,6 +352,8 @@ export function WatchRoomPage({
     duration: duration || room?.playback.duration || null,
     currentTime: liveTime,
     offsetMs: preferences.lyricsOffsetMs,
+    isPlaying: room?.playback.state === 'playing',
+    playbackRate: room?.playback.playbackRate ?? 1,
   });
 
   const loadOrQueueMedia = useCallback(
@@ -269,13 +366,22 @@ export function WatchRoomPage({
         return;
       }
 
+      const effectiveSource = parsed.source;
+      if (effectiveSource !== sourceSelector) {
+        setSourceSelector(effectiveSource);
+      }
+
       setMediaInputError(null);
       setLoadingMedia(true);
       try {
         let title = parsed.playlistId
-          ? `YouTube Playlist (${parsed.playlistId.slice(0, 8)}...)`
-          : `YouTube Video (${parsed.videoId})`;
-        let author = chosenSource === 'youtube_music' ? 'YouTube Music' : 'YouTube';
+          ? effectiveSource === 'youtube_music'
+            ? 'YouTube Music Playlist'
+            : 'YouTube Playlist'
+          : effectiveSource === 'youtube_music'
+            ? `YouTube Music Track (${parsed.videoId})`
+            : `YouTube Video (${parsed.videoId})`;
+        let author = effectiveSource === 'youtube_music' ? 'YouTube Music' : 'YouTube';
 
         if (parsed.videoId) {
           try {
@@ -295,7 +401,7 @@ export function WatchRoomPage({
             videoId: parsed.videoId,
             title,
             author,
-            source: chosenSource,
+            source: effectiveSource,
             addedBy: selfParticipant?.displayName ?? 'Host',
           };
           const nextQueue = [...currentQueue, newItem];
@@ -305,7 +411,7 @@ export function WatchRoomPage({
             playlist: nextQueue,
             ...(shouldStartImmediately
               ? {
-                  mediaSource: chosenSource,
+                  mediaSource: effectiveSource,
                   videoId: newItem.videoId,
                   playlistId: null,
                   title: newItem.title,
@@ -317,7 +423,35 @@ export function WatchRoomPage({
               : {}),
           });
           showToast('success', `Added "${title}" to queue.`);
+        } else if (parsed.playlistId) {
+          // Load full YouTube / YouTube Music playlist (tracks auto-populate into Queue once loaded)
+          playlistHydrationRunRef.current++;
+          pendingPlaylistStartVideoIdRef.current = parsed.videoId;
+
+          publishPlaybackUpdate({
+            mediaSource: effectiveSource,
+            videoId: parsed.videoId,
+            playlistId: parsed.playlistId,
+            title,
+            author,
+            duration: null,
+            position: 0,
+            state: 'playing',
+            playlist: [],
+            playlistIndex: 0,
+          });
+          if (effectiveSource === 'youtube_music') {
+            setShowLyricsPanel(true);
+          }
+          showToast(
+            'success',
+            effectiveSource === 'youtube_music'
+              ? 'Loaded YouTube Music playlist — tracks will populate in Queue.'
+              : 'Loaded YouTube playlist — items will populate in Queue.',
+          );
         } else {
+          playlistHydrationRunRef.current++;
+          pendingPlaylistStartVideoIdRef.current = null;
           let nextQueue = currentQueue;
           let nextIndex = room.playback.playlistIndex;
           if (parsed.videoId) {
@@ -330,7 +464,7 @@ export function WatchRoomPage({
                 videoId: parsed.videoId,
                 title,
                 author,
-                source: chosenSource,
+                source: effectiveSource,
                 addedBy: selfParticipant?.displayName ?? 'Host',
               };
               nextQueue = [...currentQueue, newItem];
@@ -339,9 +473,9 @@ export function WatchRoomPage({
           }
 
           publishPlaybackUpdate({
-            mediaSource: chosenSource,
+            mediaSource: effectiveSource,
             videoId: parsed.videoId,
-            playlistId: parsed.playlistId,
+            playlistId: null,
             title,
             author,
             duration: null,
@@ -350,7 +484,7 @@ export function WatchRoomPage({
             playlist: nextQueue,
             playlistIndex: nextIndex,
           });
-          if (chosenSource === 'youtube_music') {
+          if (effectiveSource === 'youtube_music') {
             setShowLyricsPanel(true);
           }
         }
@@ -401,8 +535,12 @@ export function WatchRoomPage({
 
   const handlePlayPrev = () => {
     if (!room || !isHost) return;
-    if (room.playback.playlistId && !room.playback.videoId && playerRef.current) {
-      playerRef.current.previousVideo();
+    if (room.playback.playlistId && playerRef.current) {
+      try {
+        playerRef.current.previousVideo();
+      } catch {
+        // ignore
+      }
       return;
     }
     if (room.playback.playlistIndex > 0) {
@@ -412,8 +550,12 @@ export function WatchRoomPage({
 
   const handlePlayNext = () => {
     if (!room || !isHost) return;
-    if (room.playback.playlistId && !room.playback.videoId && playerRef.current) {
-      playerRef.current.nextVideo();
+    if (room.playback.playlistId && playerRef.current) {
+      try {
+        playerRef.current.nextVideo();
+      } catch {
+        // ignore
+      }
       return;
     }
     if (room.playback.playlistIndex < room.playback.playlist.length - 1) {
@@ -839,6 +981,33 @@ export function WatchRoomPage({
 
                     {isHost && hasMedia && (
                       <>
+                        {(room.playback.playlist.length > 1 || room.playback.playlistId) && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={handlePlayPrev}
+                              disabled={!room.playback.playlistId && room.playback.playlistIndex <= 0}
+                              title="Previous track"
+                              aria-label="Previous track"
+                              className="sr-btn-icon h-8 w-8 flex items-center justify-center disabled:opacity-35"
+                            >
+                              <SkipBack className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handlePlayNext}
+                              disabled={
+                                !room.playback.playlistId &&
+                                room.playback.playlistIndex >= room.playback.playlist.length - 1
+                              }
+                              title="Next track"
+                              aria-label="Next track"
+                              className="sr-btn-icon h-8 w-8 flex items-center justify-center disabled:opacity-35"
+                            >
+                              <SkipForward className="w-3.5 h-3.5" />
+                            </button>
+                          </>
+                        )}
                         <button
                           type="button"
                           onClick={() => setRepeatTrack((r) => !r)}
@@ -973,7 +1142,7 @@ export function WatchRoomPage({
                       }}
                       placeholder={
                         sourceSelector === 'youtube_music'
-                          ? 'Paste YouTube Music link...'
+                          ? 'Paste YouTube Music song, album, or playlist link...'
                           : 'Paste YouTube video or playlist link...'
                       }
                       className="sr-input flex-1 min-w-0 h-9 px-3 text-sm"
