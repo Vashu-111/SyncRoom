@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import {
   AlertCircle,
   Check,
-  Clock,
   Copy,
   Crown,
   ListMusic,
@@ -35,11 +34,11 @@ import { SubtitlesPopover } from '../components/player/SubtitlesPopover.tsx';
 import { FloatingReactionsOverlay } from '../components/reactions/FloatingReactionsOverlay.tsx';
 import { ReactionBar } from '../components/reactions/ReactionBar.tsx';
 import { ChatPanel } from '../components/chat/ChatPanel.tsx';
-import { CommentsPanel } from '../components/comments/CommentsPanel.tsx';
 import { ParticipantsPanel } from '../components/room/ParticipantsPanel.tsx';
 import { LyricsPanel } from '../components/lyrics/LyricsPanel.tsx';
 import { PlaylistQueuePanel } from '../components/playlist/PlaylistQueuePanel.tsx';
 import { RoomSettingsModal } from '../components/room/RoomSettingsModal.tsx';
+import { useDynamicVideoColors } from '../hooks/useDynamicVideoColors.ts';
 import { useFullscreen } from '../hooks/useFullscreen.ts';
 import { useRoomConnection } from '../hooks/useRoomConnection.ts';
 import { usePlaybackSync } from '../hooks/usePlaybackSync.ts';
@@ -68,8 +67,8 @@ interface WatchRoomPageProps {
   onLeaveRoom: (reason?: string) => void;
 }
 
-type SideTab = 'chat' | 'queue' | 'comments' | 'people';
-type MobileTab = 'lyrics' | 'chat' | 'queue' | 'comments' | 'people';
+type SideTab = 'chat' | 'queue' | 'people';
+type MobileTab = 'lyrics' | 'chat' | 'queue' | 'people';
 
 export function WatchRoomPage({
   roomCode,
@@ -394,6 +393,15 @@ export function WatchRoomPage({
     publishPlaybackUpdate,
     onMediaAdvance: handleMediaAdvance,
     onNativePlaylistLoaded: handleNativePlaylistLoaded,
+  });
+
+  // Live video-reactive dynamic page colors & 4-corner ambient lighting
+  const liveAmbientColors = useDynamicVideoColors({
+    videoId: room?.playback.videoId ?? null,
+    liveTime,
+    duration: duration || room?.playback.duration || 0,
+    isPlaying: room?.playback.state === 'playing',
+    enabled: true,
   });
 
   // Independent Video Subtitles controller (strictly separate from Music Lyrics)
@@ -1041,6 +1049,7 @@ export function WatchRoomPage({
                   videoId={room.playback.videoId}
                   isPlaying={room.playback.state === 'playing'}
                   ambientLighting={preferences.ambientLighting}
+                  liveAmbientColors={liveAmbientColors}
                   mediaSource={activeMediaSource}
                   isHost={isHost}
                   initialCaptionLoadPolicy={captions.prefs.enabled ? 1 : 0}
@@ -1254,9 +1263,13 @@ export function WatchRoomPage({
                     {(
                       [
                         { id: 'lyrics', label: 'Lyrics', icon: Music2, count: 0 },
-                        { id: 'chat', label: 'Chat', icon: MessageSquare, count: room.messages.length },
+                        {
+                          id: 'chat',
+                          label: 'Chat',
+                          icon: MessageSquare,
+                          count: room.messages.length + room.comments.length,
+                        },
                         { id: 'queue', label: 'Queue', icon: ListMusic, count: room.playback.playlist.length },
-                        { id: 'comments', label: 'Moments', icon: Clock, count: room.comments.length },
                         { id: 'people', label: 'People', icon: Users, count: onlineParticipants.length },
                       ] as const
                     ).map((tab) => {
@@ -1267,7 +1280,7 @@ export function WatchRoomPage({
                           key={tab.id}
                           type="button"
                           onClick={() => setMobileTab(tab.id)}
-                          className="flex-1 min-w-[74px] h-11 px-2 text-xs font-semibold inline-flex items-center justify-center gap-1.5 border-b-2 transition-colors whitespace-nowrap"
+                          className="flex-1 min-w-[78px] h-11 px-2 text-xs font-semibold inline-flex items-center justify-center gap-1.5 border-b-2 transition-colors whitespace-nowrap"
                           style={{
                             borderColor: active ? 'var(--brand-accent)' : 'transparent',
                             color: active ? 'var(--sr-text)' : 'var(--sr-text-secondary)',
@@ -1325,12 +1338,22 @@ export function WatchRoomPage({
                     {mobileTab === 'chat' && (
                       <ChatPanel
                         messages={room.messages}
+                        comments={room.comments}
+                        currentMediaId={room.playback.videoId}
+                        liveTime={liveTime}
                         selfParticipantId={selfParticipantId}
                         hostParticipantId={room.hostParticipantId}
                         isHost={isHost}
                         isMuted={Boolean(selfParticipant?.isMuted)}
                         allowChat={room.settings.allowChat}
+                        allowParticipantRequests={room.settings.allowParticipantRequests}
                         onSendMessage={sendChatMessage}
+                        onAddComment={addVideoComment}
+                        onJumpLocal={jumpLocallyToTimestamp}
+                        onHostSeekEveryone={hostSeekEveryone}
+                        onRequestHostSeek={(ts, note) =>
+                          sendHostRequest({ requestType: 'seek', timestamp: ts, note })
+                        }
                         onClearChat={clearChat}
                       />
                     )}
@@ -1347,22 +1370,6 @@ export function WatchRoomPage({
                         onPlayPrev={handlePlayPrev}
                         onPlayNext={handlePlayNext}
                         onFocusAddUrl={() => mediaInputRef.current?.focus()}
-                      />
-                    )}
-                    {mobileTab === 'comments' && (
-                      <CommentsPanel
-                        comments={room.comments}
-                        currentMediaId={room.playback.videoId}
-                        liveTime={liveTime}
-                        isHost={isHost}
-                        isMuted={Boolean(selfParticipant?.isMuted)}
-                        allowParticipantRequests={room.settings.allowParticipantRequests}
-                        onAddComment={addVideoComment}
-                        onJumpLocal={jumpLocallyToTimestamp}
-                        onHostSeekEveryone={hostSeekEveryone}
-                        onRequestHostSeek={(ts, note) =>
-                          sendHostRequest({ requestType: 'seek', timestamp: ts, note })
-                        }
                       />
                     )}
                     {mobileTab === 'people' && (
@@ -1544,9 +1551,13 @@ export function WatchRoomPage({
                 {(
                   [
                     { id: 'lyrics', label: 'Lyrics', icon: Music2, count: 0 },
-                    { id: 'chat', label: 'Chat', icon: MessageSquare, count: room.messages.length },
+                    {
+                      id: 'chat',
+                      label: 'Chat',
+                      icon: MessageSquare,
+                      count: room.messages.length + room.comments.length,
+                    },
                     { id: 'queue', label: 'Queue', icon: ListMusic, count: room.playback.playlist.length },
-                    { id: 'comments', label: 'Moments', icon: Clock, count: room.comments.length },
                     { id: 'people', label: 'People', icon: Users, count: onlineParticipants.length },
                   ] as const
                 ).map((tab) => {
@@ -1557,7 +1568,7 @@ export function WatchRoomPage({
                       key={tab.id}
                       type="button"
                       onClick={() => setMobileTab(tab.id)}
-                      className="flex-1 min-w-[74px] h-11 px-2 text-xs font-semibold inline-flex items-center justify-center gap-1.5 border-b-2 transition-colors whitespace-nowrap"
+                      className="flex-1 min-w-[78px] h-11 px-2 text-xs font-semibold inline-flex items-center justify-center gap-1.5 border-b-2 transition-colors whitespace-nowrap"
                       style={{
                         borderColor: active ? 'var(--brand-accent)' : 'transparent',
                         color: active ? 'var(--sr-text)' : 'var(--sr-text-secondary)',
@@ -1615,12 +1626,22 @@ export function WatchRoomPage({
                 {mobileTab === 'chat' && (
                   <ChatPanel
                     messages={room.messages}
+                    comments={room.comments}
+                    currentMediaId={room.playback.videoId}
+                    liveTime={liveTime}
                     selfParticipantId={selfParticipantId}
                     hostParticipantId={room.hostParticipantId}
                     isHost={isHost}
                     isMuted={Boolean(selfParticipant?.isMuted)}
                     allowChat={room.settings.allowChat}
+                    allowParticipantRequests={room.settings.allowParticipantRequests}
                     onSendMessage={sendChatMessage}
+                    onAddComment={addVideoComment}
+                    onJumpLocal={jumpLocallyToTimestamp}
+                    onHostSeekEveryone={hostSeekEveryone}
+                    onRequestHostSeek={(ts, note) =>
+                      sendHostRequest({ requestType: 'seek', timestamp: ts, note })
+                    }
                     onClearChat={clearChat}
                   />
                 )}
@@ -1637,22 +1658,6 @@ export function WatchRoomPage({
                     onPlayPrev={handlePlayPrev}
                     onPlayNext={handlePlayNext}
                     onFocusAddUrl={() => mediaInputRef.current?.focus()}
-                  />
-                )}
-                {mobileTab === 'comments' && (
-                  <CommentsPanel
-                    comments={room.comments}
-                    currentMediaId={room.playback.videoId}
-                    liveTime={liveTime}
-                    isHost={isHost}
-                    isMuted={Boolean(selfParticipant?.isMuted)}
-                    allowParticipantRequests={room.settings.allowParticipantRequests}
-                    onAddComment={addVideoComment}
-                    onJumpLocal={jumpLocallyToTimestamp}
-                    onHostSeekEveryone={hostSeekEveryone}
-                    onRequestHostSeek={(ts, note) =>
-                      sendHostRequest({ requestType: 'seek', timestamp: ts, note })
-                    }
                   />
                 )}
                 {mobileTab === 'people' && (
@@ -1673,34 +1678,36 @@ export function WatchRoomPage({
           )}
         </main>
 
-        {/* COLLAPSIBLE UNIFIED RIGHT SIDEBAR (Desktop: Chat / Queue / Moments / People) */}
+        {/* COLLAPSIBLE UNIFIED RIGHT SIDEBAR (Desktop: Chat + Timestamps / Queue / People) */}
         {!focusMode && (
           <aside
             className="hidden lg:flex flex-col w-[348px] xl:w-[376px] shrink-0 border-l sr-divider h-[calc(100vh-52px)] sticky top-[52px]"
             style={{
               backgroundColor: 'var(--sr-surface)',
-              backdropFilter: 'blur(var(--sr-blur)) saturate(160%)',
-              WebkitBackdropFilter: 'blur(var(--sr-blur)) saturate(160%)',
+              backdropFilter: 'blur(var(--sr-blur)) saturate(var(--sr-blur-sat))',
+              WebkitBackdropFilter: 'blur(var(--sr-blur)) saturate(var(--sr-blur-sat))',
             }}
           >
             <div
-              className="grid grid-cols-4 border-b sr-divider shrink-0"
+              className="grid grid-cols-3 border-b sr-divider shrink-0"
               style={{ backgroundColor: 'var(--sr-surface-2)' }}
             >
               {(
                 [
-                  { id: 'chat', label: 'Chat', icon: MessageSquare, count: null },
+                  {
+                    id: 'chat',
+                    label: 'Chat',
+                    icon: MessageSquare,
+                    count:
+                      room.messages.length + room.comments.length > 0
+                        ? room.messages.length + room.comments.length
+                        : null,
+                  },
                   {
                     id: 'queue',
                     label: 'Queue',
                     icon: ListMusic,
                     count: room.playback.playlist.length > 0 ? room.playback.playlist.length : null,
-                  },
-                  {
-                    id: 'comments',
-                    label: 'Moments',
-                    icon: Clock,
-                    count: room.comments.length > 0 ? room.comments.length : null,
                   },
                   {
                     id: 'people',
@@ -1718,7 +1725,7 @@ export function WatchRoomPage({
                     key={tab.id}
                     type="button"
                     onClick={() => setSideTab(tab.id)}
-                    className="h-11 px-1.5 text-xs font-semibold inline-flex items-center justify-center gap-1 border-b-2 transition-colors whitespace-nowrap"
+                    className="h-11 px-2 text-xs font-semibold inline-flex items-center justify-center gap-1.5 border-b-2 transition-colors whitespace-nowrap"
                     style={{
                       borderColor: active ? 'var(--brand-accent)' : 'transparent',
                       color: active ? 'var(--sr-text)' : 'var(--sr-text-secondary)',
@@ -1751,12 +1758,22 @@ export function WatchRoomPage({
               {sideTab === 'chat' && (
                 <ChatPanel
                   messages={room.messages}
+                  comments={room.comments}
+                  currentMediaId={room.playback.videoId}
+                  liveTime={liveTime}
                   selfParticipantId={selfParticipantId}
                   hostParticipantId={room.hostParticipantId}
                   isHost={isHost}
                   isMuted={Boolean(selfParticipant?.isMuted)}
                   allowChat={room.settings.allowChat}
+                  allowParticipantRequests={room.settings.allowParticipantRequests}
                   onSendMessage={sendChatMessage}
+                  onAddComment={addVideoComment}
+                  onJumpLocal={jumpLocallyToTimestamp}
+                  onHostSeekEveryone={hostSeekEveryone}
+                  onRequestHostSeek={(ts, note) =>
+                    sendHostRequest({ requestType: 'seek', timestamp: ts, note })
+                  }
                   onClearChat={clearChat}
                 />
               )}
@@ -1774,23 +1791,6 @@ export function WatchRoomPage({
                   onPlayPrev={handlePlayPrev}
                   onPlayNext={handlePlayNext}
                   onFocusAddUrl={() => mediaInputRef.current?.focus()}
-                />
-              )}
-
-              {sideTab === 'comments' && (
-                <CommentsPanel
-                  comments={room.comments}
-                  currentMediaId={room.playback.videoId}
-                  liveTime={liveTime}
-                  isHost={isHost}
-                  isMuted={Boolean(selfParticipant?.isMuted)}
-                  allowParticipantRequests={room.settings.allowParticipantRequests}
-                  onAddComment={addVideoComment}
-                  onJumpLocal={jumpLocallyToTimestamp}
-                  onHostSeekEveryone={hostSeekEveryone}
-                  onRequestHostSeek={(ts, note) =>
-                    sendHostRequest({ requestType: 'seek', timestamp: ts, note })
-                  }
                 />
               )}
 

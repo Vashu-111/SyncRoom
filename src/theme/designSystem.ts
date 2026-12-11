@@ -29,17 +29,17 @@ export const BRAND_ACCENT_HEX = '#FF0033';
 export const DESIGN_LANGUAGES: DesignLanguageMeta[] = [
   {
     id: 'material',
-    name: 'Material 3',
-    shortName: 'Material',
-    tagline: 'Balanced tonal surfaces & expressive shapes',
+    name: 'Material Clay',
+    shortName: 'Clay',
+    tagline: 'Soft pillowy clay cards & gentle tactile depth',
     description:
-      'Default SyncRoom experience built on warm-neutral tonal elevation, rounded controls, and clear typographic hierarchy.',
-    characteristics: ['Tonal surfaces', 'Expressive radii', 'Universal clarity'],
+      'Calm, sculptural claymorphic surfaces with soft inner highlights, gentle shadows, and tactile rounded controls.',
+    characteristics: ['Soft clay depth', 'Inner specular sheen', 'Calm clarity'],
   },
   {
     id: 'youtube',
     name: 'YouTube Theater',
-    shortName: 'YouTube',
+    shortName: 'Theater',
     tagline: 'Media-first layout with crisp framing',
     description:
       'Familiar watch-page structure prioritizing thumbnails, prominent player staging, and compact high-contrast controls.',
@@ -56,30 +56,30 @@ export const DESIGN_LANGUAGES: DesignLanguageMeta[] = [
   },
   {
     id: 'miuix',
-    name: 'MIUIX Hyper',
-    shortName: 'MIUIX',
-    tagline: 'Layered richness & refined super-ellipses',
+    name: 'MIUIX HyperOS',
+    shortName: 'HyperOS',
+    tagline: 'Pure black canvas & clean grouped cards',
     description:
-      'Expressive layered cards, soft diffused shadows, bold display typography, and fluid control responsiveness.',
-    characteristics: ['Layered depth', 'Generous curves', 'Bold hierarchy'],
+      'Understated native HyperOS clarity with pitch-black OLED contrast, clean rounded card groups, and zero visual clutter.',
+    characteristics: ['Pure OLED black', 'Grouped cards', 'Clean simplicity'],
   },
   {
     id: 'liquid-glass',
     name: 'Liquid Glass',
     shortName: 'Glass',
-    tagline: 'Frosted translucency & specular depth',
+    tagline: 'Crystal frosted capsules & refractive light',
     description:
-      'Backdrop-blurred translucent panels with soft rim reflections and curated ambient canvas lighting, tuned for legibility.',
-    characteristics: ['Frosted blur', 'Specular edges', 'Floating panels'],
+      'Clean optical frosted panels on a neutral canvas with luminous glass rims that softly refract the playing video.',
+    characteristics: ['Clear optical glass', 'Specular rims', 'Dynamic refraction'],
   },
   {
     id: 'classic',
-    name: 'Classic',
+    name: 'Classic Music',
     shortName: 'Classic',
-    tagline: 'Lightweight, conventional & distraction-free',
+    tagline: 'YouTube Music × Apple Music Now Playing',
     description:
-      'Zero-blur neutral surfaces, sharp hairline borders, and minimal motion engineered for maximum speed on any device.',
-    characteristics: ['Zero blur', 'Crisp borders', 'Ultra-fast'],
+      'Immersive audio-first styling with borderless tonal surfaces, bold typography, and dynamic artwork-tinted atmosphere.',
+    characteristics: ['Now Playing wash', 'Tonal surfaces', 'Music-first feel'],
   },
 ];
 

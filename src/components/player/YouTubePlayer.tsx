@@ -6,6 +6,7 @@ import {
   type YTPlayerInstance,
 } from '../../services/youtube.ts';
 import type { MediaSource } from '../../types/syncroom.ts';
+import type { LiveAmbientColors, RgbColor } from '../../hooks/useDynamicVideoColors.ts';
 
 interface YouTubePlayerProps {
   playerRef: React.MutableRefObject<YTPlayerInstance | null>;
@@ -13,6 +14,7 @@ interface YouTubePlayerProps {
   videoId?: string | null;
   isPlaying?: boolean;
   ambientLighting?: boolean;
+  liveAmbientColors?: LiveAmbientColors | null;
   mediaSource: MediaSource;
   isHost: boolean;
   initialCaptionLoadPolicy?: 0 | 1;
@@ -24,7 +26,9 @@ interface YouTubePlayerProps {
   onQuickLoadSample?: (url: string, source: MediaSource) => void;
 }
 
-const AMBIENT_FRAME_SLOTS = ['hqdefault', '1', '2', '3'] as const;
+function rgbaStr(c: RgbColor, alpha: number): string {
+  return `rgba(${c.r}, ${c.g}, ${c.b}, ${alpha})`;
+}
 
 export function YouTubePlayer({
   playerRef,
@@ -32,6 +36,7 @@ export function YouTubePlayer({
   videoId = null,
   isPlaying = false,
   ambientLighting = true,
+  liveAmbientColors = null,
   mediaSource,
   isHost,
   initialCaptionLoadPolicy = 0,
@@ -46,7 +51,6 @@ export function YouTubePlayer({
   const [apiLoading, setApiLoading] = useState(true);
   const [apiError, setApiError] = useState<string | null>(null);
   const [playerError, setPlayerError] = useState<{ code: number; title: string; detail: string } | null>(null);
-  const [ambientFrameIdx, setAmbientFrameIdx] = useState(0);
 
   const onReadyRef = useRef(onReady);
   onReadyRef.current = onReady;
@@ -58,20 +62,6 @@ export function YouTubePlayer({
   onApiChangeRef.current = onApiChange;
   const initialCaptionPolicyRef = useRef(initialCaptionLoadPolicy);
   const initialCaptionLangRef = useRef(initialCaptionLangPref);
-
-  // Reset ambient frame index whenever the playing track/video changes
-  useEffect(() => {
-    setAmbientFrameIdx(0);
-  }, [videoId]);
-
-  // Gently cycle through official YouTube storyboard frames while playing so ambient lighting shifts naturally
-  useEffect(() => {
-    if (!ambientLighting || !hasMedia || !videoId || !isPlaying) return;
-    const timer = window.setInterval(() => {
-      setAmbientFrameIdx((idx) => (idx + 1) % AMBIENT_FRAME_SLOTS.length);
-    }, 15_000);
-    return () => window.clearInterval(timer);
-  }, [ambientLighting, hasMedia, videoId, isPlaying]);
 
   useEffect(() => {
     let mounted = true;
@@ -161,42 +151,53 @@ export function YouTubePlayer({
   }, [playerRef]);
 
   const showAmbient = Boolean(ambientLighting && hasMedia && videoId && !apiError);
-  const ambientFrameName = AMBIENT_FRAME_SLOTS[ambientFrameIdx] ?? 'hqdefault';
-  const ambientPrimaryUrl = videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : null;
-  const ambientActiveUrl = videoId ? `https://i.ytimg.com/vi/${videoId}/${ambientFrameName}.jpg` : null;
+  const hasLiveZones = Boolean(liveAmbientColors?.active);
+  const ambientThumbFallbackUrl = videoId ? `/api/media/thumb/${videoId}/hqdefault` : null;
+
+  const liveIntensity = isPlaying ? 0.56 + (liveAmbientColors?.pulse ?? 0.3) * 0.16 : 0.34;
+  const ambientGradient = hasLiveZones && liveAmbientColors
+    ? [
+        `radial-gradient(62% 58% at 14% 16%, ${rgbaStr(liveAmbientColors.topLeft, liveIntensity)} 0%, transparent 72%)`,
+        `radial-gradient(62% 58% at 86% 18%, ${rgbaStr(liveAmbientColors.topRight, liveIntensity * 0.94)} 0%, transparent 72%)`,
+        `radial-gradient(64% 58% at 18% 86%, ${rgbaStr(liveAmbientColors.bottomLeft, liveIntensity * 0.88)} 0%, transparent 74%)`,
+        `radial-gradient(64% 58% at 84% 84%, ${rgbaStr(liveAmbientColors.bottomRight, liveIntensity * 0.92)} 0%, transparent 74%)`,
+        `radial-gradient(75% 75% at 50% 50%, ${rgbaStr(liveAmbientColors.dominant, liveIntensity * 0.58)} 0%, transparent 78%)`,
+      ].join(', ')
+    : undefined;
 
   return (
     <div className="relative isolate w-full">
-      {/* YouTube-style Ambient Mode Lighting Halo (soft blurred color bleed behind the video) */}
-      {showAmbient && ambientPrimaryUrl && (
+      {/* Live Video-Reactive Ambient Mode Halo (4-corner directional lighting synced to current playback position) */}
+      {showAmbient && (
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute -inset-4 sm:-inset-8 -z-10 select-none overflow-visible"
+          className="pointer-events-none absolute -inset-5 sm:-inset-9 -z-10 select-none overflow-visible"
         >
-          {/* Base wide cinema glow */}
-          <div
-            className={`absolute inset-0 transition-opacity duration-1000 ${isPlaying ? 'sr-ambient-halo' : ''}`}
-            style={{
-              backgroundImage: `url(${ambientPrimaryUrl})`,
-              backgroundSize: 'cover',
-              backgroundPosition: 'center',
-              filter: 'blur(56px) saturate(2.1) contrast(1.1)',
-              opacity: isPlaying ? 0.58 : 0.34,
-              borderRadius: 'var(--sr-radius-player)',
-            }}
-          />
-          {/* Scene-shifting color aura crossfade */}
-          {ambientActiveUrl && ambientActiveUrl !== ambientPrimaryUrl && (
+          {/* Soft poster base bleed for instant lock before frame analysis finishes */}
+          {ambientThumbFallbackUrl && (
             <div
-              key={ambientActiveUrl}
-              className="absolute inset-2 transition-opacity duration-[2200ms]"
+              className="absolute inset-2 transition-opacity duration-1000"
               style={{
-                backgroundImage: `url(${ambientActiveUrl})`,
+                backgroundImage: `url(${ambientThumbFallbackUrl})`,
                 backgroundSize: 'cover',
                 backgroundPosition: 'center',
-                filter: 'blur(44px) saturate(1.9)',
-                opacity: isPlaying ? 0.42 : 0.18,
+                filter: 'blur(60px) saturate(1.85)',
+                opacity: hasLiveZones ? (isPlaying ? 0.24 : 0.14) : isPlaying ? 0.48 : 0.28,
                 borderRadius: 'var(--sr-radius-player)',
+              }}
+            />
+          )}
+
+          {/* Live 4-corner timeline-reactive color wash */}
+          {ambientGradient && (
+            <div
+              className={`absolute inset-0 ${isPlaying ? 'sr-ambient-halo' : ''}`}
+              style={{
+                backgroundImage: ambientGradient,
+                filter: 'blur(42px) saturate(1.45)',
+                borderRadius: 'calc(var(--sr-radius-player) + 16px)',
+                transition: 'background-image 1200ms ease, opacity 900ms ease',
+                opacity: isPlaying ? 0.95 : 0.65,
               }}
             />
           )}

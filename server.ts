@@ -515,6 +515,56 @@ async function startServer() {
     }
   });
 
+  // Safe same-origin YouTube thumbnail frame proxy for live canvas color extraction (zero SSRF)
+  const ALLOWED_THUMB_SLOTS = new Set(['hqdefault', 'mqdefault', '1', '2', '3']);
+  const thumbCache = new Map<string, { buf: Buffer; contentType: string; expiresAt: number }>();
+
+  app.get('/api/media/thumb/:videoId/:slot', async (req: Request, res: Response) => {
+    const videoId = String(req.params['videoId'] || '').trim();
+    const slot = String(req.params['slot'] || '').trim();
+    if (!/^[A-Za-z0-9_-]{11}$/.test(videoId) || !ALLOWED_THUMB_SLOTS.has(slot)) {
+      res.status(400).end();
+      return;
+    }
+
+    const cacheKey = `${videoId}:${slot}`;
+    const now = Date.now();
+    const cached = thumbCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      res.setHeader('Content-Type', cached.contentType);
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+      res.send(cached.buf);
+      return;
+    }
+
+    try {
+      const upstream = await fetch(`https://i.ytimg.com/vi/${videoId}/${slot}.jpg`, {
+        signal: AbortSignal.timeout(4500),
+      });
+      if (!upstream.ok) {
+        res.status(404).end();
+        return;
+      }
+      const arr = await upstream.arrayBuffer();
+      const buf = Buffer.from(arr);
+      const contentType = upstream.headers.get('content-type') || 'image/jpeg';
+
+      if (thumbCache.size >= 80) {
+        const oldestKey = thumbCache.keys().next().value;
+        if (oldestKey) thumbCache.delete(oldestKey);
+      }
+      thumbCache.set(cacheKey, { buf, contentType, expiresAt: now + 15 * 60 * 1000 });
+
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+      res.send(buf);
+    } catch {
+      res.status(502).end();
+    }
+  });
+
   // LRCLib synchronized lyrics proxy
   app.get('/api/lyrics', async (req: Request, res: Response) => {
     try {

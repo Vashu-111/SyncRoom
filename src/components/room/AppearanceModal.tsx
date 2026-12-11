@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type CSSProperties } from 'react';
 import { Check, Monitor, Moon, Music2, Play, Sparkles, Sun, Users, X } from 'lucide-react';
 import {
   DESIGN_LANGUAGES,
@@ -261,10 +261,19 @@ export function AppearanceModal({ open, onClose }: AppearanceModalProps) {
               data-design={draftLang}
               data-mode={previewResolvedMode}
               className="sr-page flex-1 p-4 space-y-3 border overflow-hidden"
-              style={{
-                borderRadius: 'var(--sr-radius-card)',
-                borderColor: 'var(--sr-border-strong)',
-              }}
+              style={
+                {
+                  borderRadius: 'var(--sr-radius-card)',
+                  borderColor: 'var(--sr-border-strong)',
+                  '--sr-dyn-active': '1',
+                  '--sr-dyn-r': '218',
+                  '--sr-dyn-g': '146',
+                  '--sr-dyn-b': '72',
+                  '--sr-dyn2-r': '78',
+                  '--sr-dyn2-g': '114',
+                  '--sr-dyn2-b': '164',
+                } as CSSProperties
+              }
             >
               {/* Preview Mini Room Header */}
               <div className="sr-card sr-dot-accent px-3.5 py-2.5 flex items-center justify-between gap-2">
