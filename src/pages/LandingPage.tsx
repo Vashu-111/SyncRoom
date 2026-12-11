@@ -1,10 +1,8 @@
 import { useState, type FormEvent } from 'react';
-import { ArrowRight, Loader2, Maximize, Minimize, Moon, Palette, Sun, Trash2 } from 'lucide-react';
+import { ArrowRight, Loader2, Maximize, Minimize, Settings, Trash2 } from 'lucide-react';
 import { BrandMark } from '../components/common/BrandMark.tsx';
 import { PWAInstallButton } from '../components/common/PWAInstallButton.tsx';
 import { useFullscreen } from '../hooks/useFullscreen.ts';
-import { DESIGN_LANGUAGES } from '../theme/designSystem.ts';
-import { useTheme } from '../theme/ThemeProvider.tsx';
 import { normalizeRoomCode } from '../utils/validators.ts';
 import type { HostedRoomSummary } from '../services/roomService.ts';
 
@@ -13,7 +11,6 @@ interface LandingPageProps {
   onNavigateCreate: () => void;
   onNavigateJoin: (prefillCode?: string) => void;
   onCloseHostedRoom?: (roomCode: string) => Promise<void> | void;
-  onOpenAppearance: () => void;
   onOpenUserSettings: () => void;
 }
 
@@ -22,16 +19,11 @@ export function LandingPage({
   onNavigateCreate,
   onNavigateJoin,
   onCloseHostedRoom,
-  onOpenAppearance,
   onOpenUserSettings,
 }: LandingPageProps) {
-  const { designLanguage, resolvedMode, toggleQuickMode } = useTheme();
   const { isFullscreen, isSupported: fullscreenSupported, toggleFullscreen } = useFullscreen();
   const [quickCode, setQuickCode] = useState('');
   const [closingCode, setClosingCode] = useState<string | null>(null);
-
-  const currentThemeMeta =
-    DESIGN_LANGUAGES.find((d) => d.id === designLanguage) ?? DESIGN_LANGUAGES[0];
 
   const handleQuickJoin = (e: FormEvent) => {
     e.preventDefault();
@@ -41,56 +33,51 @@ export function LandingPage({
 
   return (
     <div className="sr-page min-h-screen flex flex-col">
-      {/* Compact 3-zone Top Bar Contract */}
-      <header className="sr-header sticky top-0 z-30 w-full">
-        <div className="max-w-5xl mx-auto px-4 sm:px-8 h-[52px] flex items-center justify-between gap-8">
+      {/* Minimal Floating Top Controls (no header bar) */}
+      <div className="sticky top-0 z-30 w-full pointer-events-none">
+        <div className="max-w-5xl mx-auto px-4 sm:px-8 pt-4 sm:pt-5 flex items-center justify-between gap-4">
           <a
             href="/"
             onClick={(e) => {
               e.preventDefault();
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
-            className="inline-flex items-center gap-2 text-base font-display font-bold text-[var(--sr-text)] whitespace-nowrap shrink-0"
+            className="pointer-events-auto inline-flex items-center gap-2 text-base font-display font-bold text-[var(--sr-text)] whitespace-nowrap shrink-0"
           >
             <BrandMark size={24} />
             SyncRoom
           </a>
 
-          <nav className="hidden sm:flex items-center gap-6 text-sm font-medium text-[var(--sr-text-secondary)]">
-            <button
-              type="button"
-              onClick={() => onNavigateJoin()}
-              className="hover:text-[var(--sr-text)] transition-colors whitespace-nowrap shrink-0"
-            >
-              Join Room
-            </button>
-            <button
-              type="button"
-              onClick={onOpenAppearance}
-              className="hover:text-[var(--sr-text)] transition-colors whitespace-nowrap shrink-0"
-            >
-              Appearance
-            </button>
+          <div className="pointer-events-auto flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={onOpenUserSettings}
-              className="hover:text-[var(--sr-text)] transition-colors whitespace-nowrap shrink-0"
+              title="Settings"
+              aria-label="Open Settings"
+              className="sr-btn-icon h-10 w-10 sm:w-auto sm:px-3.5 text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
             >
-              Settings
+              <Settings className="w-4 h-4" />
+              <span className="hidden sm:inline">Settings</span>
             </button>
-          </nav>
 
-          <div className="shrink-0">
-            <button
-              type="button"
-              onClick={onNavigateCreate}
-              className="sr-btn-primary h-9 px-4 text-xs font-semibold whitespace-nowrap shrink-0"
-            >
-              Create Room
-            </button>
+            {fullscreenSupported && (
+              <button
+                type="button"
+                onClick={() => void toggleFullscreen()}
+                title={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
+                aria-label={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
+                className="sr-btn-icon h-10 w-10 inline-flex items-center justify-center shrink-0"
+              >
+                {isFullscreen ? (
+                  <Minimize className="w-4 h-4" />
+                ) : (
+                  <Maximize className="w-4 h-4" />
+                )}
+              </button>
+            )}
           </div>
         </div>
-      </header>
+      </div>
 
       {/* Ultra-Minimal Centered Create & Join Stage */}
       <main className="flex-1 w-full max-w-2xl mx-auto px-4 sm:px-8 py-12 sm:py-16 flex flex-col justify-center">
@@ -177,7 +164,13 @@ export function LandingPage({
                 </span>
                 <span className="font-mono tabular-nums">{hostedRooms.length} active</span>
               </div>
-              <div className="divide-y sr-divider border sr-divider overflow-hidden" style={{ borderRadius: 'var(--sr-radius-panel)', backgroundColor: 'var(--sr-surface)' }}>
+              <div
+                className="divide-y sr-divider border sr-divider overflow-hidden"
+                style={{
+                  borderRadius: 'var(--sr-radius-panel)',
+                  backgroundColor: 'var(--sr-surface)',
+                }}
+              >
                 {hostedRooms.map((r) => {
                   const isClosing = closingCode === r.roomCode;
                   return (
@@ -236,57 +229,11 @@ export function LandingPage({
         </div>
       </main>
 
-      {/* Quiet Compact Footer with Instant Theme & Mode Controls */}
-      <footer className="border-t sr-divider">
-        <div className="max-w-5xl mx-auto px-4 sm:px-8 py-4 flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--sr-text-muted)]">
-          <span>SyncRoom · Powered by the official YouTube IFrame Player API</span>
-          <div className="flex items-center gap-2 flex-wrap">
-            <PWAInstallButton />
-            {fullscreenSupported && (
-              <button
-                type="button"
-                onClick={() => void toggleFullscreen()}
-                className="sr-btn-ghost h-8 px-2.5 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
-              >
-                {isFullscreen ? (
-                  <>
-                    <Minimize className="w-3.5 h-3.5" />
-                    Exit Fullscreen
-                  </>
-                ) : (
-                  <>
-                    <Maximize className="w-3.5 h-3.5" />
-                    Fullscreen
-                  </>
-                )}
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={toggleQuickMode}
-              className="sr-btn-ghost h-8 px-2.5 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
-            >
-              {resolvedMode === 'dark' ? (
-                <>
-                  <Sun className="w-3.5 h-3.5" />
-                  Light
-                </>
-              ) : (
-                <>
-                  <Moon className="w-3.5 h-3.5" />
-                  Dark
-                </>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={onOpenAppearance}
-              className="sr-btn-ghost h-8 px-2.5 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
-            >
-              <Palette className="w-3.5 h-3.5 text-[var(--brand-accent)]" />
-              {currentThemeMeta.name}
-            </button>
-          </div>
+      {/* Quiet Minimal Copyright Footer */}
+      <footer className="w-full">
+        <div className="max-w-5xl mx-auto px-4 sm:px-8 py-5 flex items-center justify-center gap-3 text-xs text-[var(--sr-text-muted)]">
+          <span>© basil creativity</span>
+          <PWAInstallButton compact />
         </div>
       </footer>
     </div>

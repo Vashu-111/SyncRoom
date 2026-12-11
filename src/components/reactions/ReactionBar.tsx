@@ -7,7 +7,7 @@ interface ReactionBarProps {
 
 export function ReactionBar({ disabled, onReact }: ReactionBarProps) {
   return (
-    <div className="flex items-center gap-1.5 overflow-x-auto py-0.5">
+    <div className="flex items-center gap-1 overflow-x-auto">
       {ALLOWED_REACTION_EMOJIS.map((emoji) => (
         <button
           key={emoji}
@@ -15,7 +15,8 @@ export function ReactionBar({ disabled, onReact }: ReactionBarProps) {
           disabled={disabled}
           onClick={() => onReact(emoji)}
           title={disabled ? 'Reactions are disabled in this room' : `React with ${emoji}`}
-          className="sr-btn-icon h-9 min-w-[40px] px-2 text-base flex items-center justify-center active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
+          aria-label={`React with ${emoji}`}
+          className="sr-btn-ghost h-9 min-w-[38px] px-2 text-base flex items-center justify-center hover:scale-110 active:scale-95 transition-transform disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
         >
           {emoji}
         </button>

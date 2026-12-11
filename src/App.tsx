@@ -420,7 +420,7 @@ export default function App() {
             defaultDisplayName={preferences.displayName || authUser?.displayName || ''}
             getSavedSessionToken={getSavedSessionToken}
             onBack={() => navigate('/', { view: 'landing' })}
-            onOpenAppearance={() => setShowAppearance(true)}
+            onOpenUserSettings={() => setShowUserSettings(true)}
             onJoined={handleJoinedRoom}
           />
         );
@@ -447,7 +447,7 @@ export default function App() {
           defaultDisplayName={preferences.displayName || authUser?.displayName || ''}
           defaultSource={preferences.defaultSource}
           onBack={() => navigate('/', { view: 'landing' })}
-          onOpenAppearance={() => setShowAppearance(true)}
+          onOpenUserSettings={() => setShowUserSettings(true)}
           onEnterRoom={handleEnterCreatedRoom}
         />
       );
@@ -460,7 +460,7 @@ export default function App() {
           defaultDisplayName={preferences.displayName || authUser?.displayName || ''}
           getSavedSessionToken={getSavedSessionToken}
           onBack={() => navigate('/', { view: 'landing' })}
-          onOpenAppearance={() => setShowAppearance(true)}
+          onOpenUserSettings={() => setShowUserSettings(true)}
           onJoined={handleJoinedRoom}
         />
       );
@@ -496,7 +496,6 @@ export default function App() {
               : navigate('/join', { view: 'join' })
           }
           onCloseHostedRoom={authUser ? handleCloseHostedRoom : undefined}
-          onOpenAppearance={() => setShowAppearance(true)}
           onOpenUserSettings={() => setShowUserSettings(true)}
         />
       </>

@@ -1,6 +1,18 @@
 import { useState, type FormEvent } from 'react';
-import { ArrowLeft, ArrowRight, Check, Copy, Loader2, Music2, Palette, Video } from 'lucide-react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  Copy,
+  Loader2,
+  Maximize,
+  Minimize,
+  Music2,
+  Settings,
+  Video,
+} from 'lucide-react';
 import { BrandMark } from '../components/common/BrandMark.tsx';
+import { useFullscreen } from '../hooks/useFullscreen.ts';
 import { createRoom, type CreateRoomResponse } from '../services/roomService.ts';
 import type { MediaSource } from '../types/syncroom.ts';
 
@@ -8,7 +20,7 @@ interface CreateRoomPageProps {
   defaultDisplayName: string;
   defaultSource: MediaSource;
   onBack: () => void;
-  onOpenAppearance: () => void;
+  onOpenUserSettings: () => void;
   onEnterRoom: (created: CreateRoomResponse) => void;
 }
 
@@ -16,9 +28,10 @@ export function CreateRoomPage({
   defaultDisplayName,
   defaultSource,
   onBack,
-  onOpenAppearance,
+  onOpenUserSettings,
   onEnterRoom,
 }: CreateRoomPageProps) {
+  const { isFullscreen, isSupported: fullscreenSupported, toggleFullscreen } = useFullscreen();
   const [displayName, setDisplayName] = useState(defaultDisplayName);
   const [roomName, setRoomName] = useState('');
   const [mediaSource, setMediaSource] = useState<MediaSource>(defaultSource);
@@ -67,37 +80,50 @@ export function CreateRoomPage({
 
   return (
     <div className="sr-page min-h-screen flex flex-col">
-      <header className="sr-header w-full">
-        <div className="max-w-5xl mx-auto px-4 sm:px-8 h-[52px] flex items-center justify-between gap-6">
+      {/* Minimal Floating Top Controls */}
+      <div className="sticky top-0 z-30 w-full pointer-events-none">
+        <div className="max-w-5xl mx-auto px-4 sm:px-8 pt-4 sm:pt-5 flex items-center justify-between gap-4">
           <button
             type="button"
             onClick={onBack}
-            className="inline-flex items-center gap-2 text-base font-display font-bold text-[var(--sr-text)] whitespace-nowrap shrink-0"
+            aria-label="Back to SyncRoom home"
+            className="pointer-events-auto inline-flex items-center gap-2 text-base font-display font-bold text-[var(--sr-text)] hover:opacity-85 transition-opacity whitespace-nowrap shrink-0"
           >
+            <ArrowLeft className="w-4 h-4 text-[var(--sr-text-muted)]" />
             <BrandMark size={24} />
             SyncRoom
           </button>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="pointer-events-auto flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={onOpenAppearance}
-              className="sr-btn-ghost h-8 px-2.5 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+              onClick={onOpenUserSettings}
+              title="Settings"
+              aria-label="Open Settings"
+              className="sr-btn-icon h-10 w-10 sm:w-auto sm:px-3.5 text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
             >
-              <Palette className="w-3.5 h-3.5 text-[var(--brand-accent)]" />
-              <span className="hidden sm:inline">Appearance</span>
+              <Settings className="w-4 h-4" />
+              <span className="hidden sm:inline">Settings</span>
             </button>
-            <button
-              type="button"
-              onClick={onBack}
-              className="sr-btn-ghost h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium whitespace-nowrap shrink-0"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              Home
-            </button>
+
+            {fullscreenSupported && (
+              <button
+                type="button"
+                onClick={() => void toggleFullscreen()}
+                title={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
+                aria-label={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
+                className="sr-btn-icon h-10 w-10 inline-flex items-center justify-center shrink-0"
+              >
+                {isFullscreen ? (
+                  <Minimize className="w-4 h-4" />
+                ) : (
+                  <Maximize className="w-4 h-4" />
+                )}
+              </button>
+            )}
           </div>
         </div>
-      </header>
+      </div>
 
       <main className="flex-1 flex items-center justify-center px-4 py-10">
         <div className="sr-card w-full max-w-lg p-6 sm:p-8">
@@ -298,6 +324,12 @@ export function CreateRoomPage({
           )}
         </div>
       </main>
+
+      <footer className="w-full">
+        <div className="max-w-5xl mx-auto px-4 sm:px-8 py-5 flex items-center justify-center text-xs text-[var(--sr-text-muted)]">
+          <span>© basil creativity</span>
+        </div>
+      </footer>
     </div>
   );
 }

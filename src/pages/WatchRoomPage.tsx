@@ -11,7 +11,6 @@ import {
   MessageSquare,
   Minimize,
   Music2,
-  Palette,
   PanelRightClose,
   PanelRightOpen,
   Play,
@@ -23,7 +22,6 @@ import {
   Settings,
   SkipBack,
   SkipForward,
-  SlidersHorizontal,
   Sparkles,
   Users,
   Video,
@@ -31,7 +29,6 @@ import {
   X,
 } from 'lucide-react';
 import { BrandMark } from '../components/common/BrandMark.tsx';
-import { PWAInstallButton } from '../components/common/PWAInstallButton.tsx';
 import { AmbientCrossfadeLayer } from '../components/player/AmbientCrossfadeLayer.tsx';
 import { YouTubePlayer } from '../components/player/YouTubePlayer.tsx';
 import { SubtitlesPopover } from '../components/player/SubtitlesPopover.tsx';
@@ -101,7 +98,6 @@ export function WatchRoomPage({
     initialRoom?.playback.mediaSource ?? preferences.defaultSource,
   );
   const [mediaUrlInput, setMediaUrlInput] = useState('');
-  const [mediaInputMode, setMediaInputMode] = useState<'search' | 'link'>('search');
   const [searchResults, setSearchResults] = useState<SearchResultItem[]>([]);
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
@@ -751,23 +747,34 @@ export function WatchRoomPage({
     ],
   );
 
+  const trimmedMediaInput = mediaUrlInput.trim();
+  const parsedSmartUrl = useMemo(() => {
+    if (!trimmedMediaInput) return null;
+    const looksLikeUrlOrId =
+      /^https?:\/\//i.test(trimmedMediaInput) ||
+      /(?:youtube\.com|youtu\.be|music\.youtube\.com)/i.test(trimmedMediaInput);
+    if (!looksLikeUrlOrId) return null;
+    const parsed = parseYouTubeUrl(trimmedMediaInput, sourceSelector);
+    return parsed.valid ? parsed : null;
+  }, [trimmedMediaInput, sourceSelector]);
+
   const handleMediaFormSubmit = (e: FormEvent) => {
     e.preventDefault();
     const trimmed = mediaUrlInput.trim();
     if (!trimmed) return;
 
     if (isHost) {
-      if (mediaInputMode === 'search') {
-        // Smart fallback: if the host pastes a YouTube URL while in Search mode, play it directly
-        const maybeUrl = parseYouTubeUrl(trimmed, sourceSelector);
-        if (maybeUrl.valid && /^https?:\/\//i.test(trimmed)) {
-          void loadOrQueueMedia(trimmed, 'play');
-          return;
-        }
-        void runHostSearch(trimmed);
-      } else {
+      // Unified smart Omnibar: pasted YouTube / YouTube Music link plays directly; keywords run live search
+      if (parsedSmartUrl) {
         void loadOrQueueMedia(trimmed, 'play');
+        return;
       }
+      const fallbackUrl = parseYouTubeUrl(trimmed, sourceSelector);
+      if (fallbackUrl.valid && /^https?:\/\//i.test(trimmed)) {
+        void loadOrQueueMedia(trimmed, 'play');
+        return;
+      }
+      void runHostSearch(trimmed);
     } else if (canEditQueue) {
       const parsed = parseYouTubeUrl(trimmed, sourceSelector);
       if (!parsed.valid || !parsed.videoId) {
@@ -971,24 +978,26 @@ export function WatchRoomPage({
         />
       )}
 
-      {/* Compact 52px Single-Row Room Header */}
-      <header className="sr-header sticky top-0 z-30">
+      {/* Minimal Floating Room Bar (no heavy border/chrome, unified Settings + Fullscreen + Leave) */}
+      <header
+        className="sticky top-0 z-30 w-full"
+        style={{
+          backgroundImage: 'linear-gradient(to bottom, var(--sr-bg) 58%, transparent 100%)',
+        }}
+      >
         <div className="max-w-[1680px] mx-auto px-3 sm:px-5 h-[52px] flex items-center justify-between gap-3">
           {/* Left: Brand + Room Name + Copyable Code */}
           <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
             <button
               type="button"
               onClick={() => onLeaveRoom()}
-              title="Leave room"
-              className="inline-flex items-center gap-2 text-[var(--sr-text)] font-display font-bold text-sm sm:text-base shrink-0"
+              title="Back to SyncRoom home"
+              aria-label="Back to SyncRoom home"
+              className="inline-flex items-center gap-2 text-[var(--sr-text)] font-display font-bold text-sm sm:text-base hover:opacity-85 transition-opacity shrink-0"
             >
               <BrandMark size={22} />
-              <span className="hidden sm:inline">SyncRoom</span>
             </button>
-            <span className="text-[var(--sr-text-muted)] hidden sm:inline" aria-hidden="true">
-              /
-            </span>
-            <h1 className="text-sm font-display font-bold text-[var(--sr-text)] truncate max-w-[115px] sm:max-w-[200px]">
+            <h1 className="text-sm font-display font-bold text-[var(--sr-text)] truncate max-w-[130px] sm:max-w-[220px]">
               {room.roomName}
             </h1>
             <button
@@ -1037,33 +1046,8 @@ export function WatchRoomPage({
             )}
           </div>
 
-          {/* Right: Compact Utility Controls */}
-          <div className="flex items-center gap-1 shrink-0">
-            <PWAInstallButton compact />
-
-            {/* Full-Screen Browser Toggle (Hides Chrome tabs & URL bar) */}
-            {fullscreenSupported && (
-              <button
-                type="button"
-                onClick={() => void toggleFullscreen()}
-                title={isFullscreen ? 'Exit full screen' : 'Full screen app'}
-                aria-label={isFullscreen ? 'Exit full screen' : 'Enter full screen'}
-                aria-pressed={isFullscreen}
-                className="sr-btn-ghost h-8 w-8 flex items-center justify-center"
-                style={
-                  isFullscreen
-                    ? { color: 'var(--brand-accent)', backgroundColor: 'var(--brand-accent-soft)' }
-                    : undefined
-                }
-              >
-                {isFullscreen ? (
-                  <Minimize className="w-4 h-4" />
-                ) : (
-                  <Maximize className="w-4 h-4" />
-                )}
-              </button>
-            )}
-
+          {/* Right: Clean Floating Utility Controls (Focus · Settings · Fullscreen · Leave) */}
+          <div className="flex items-center gap-1.5 shrink-0">
             {/* Focus Mode Sidebar Collapse Toggle (Desktop) */}
             <button
               type="button"
@@ -1071,10 +1055,10 @@ export function WatchRoomPage({
               title={focusMode ? 'Show room sidebar' : 'Focus Mode (hide sidebar)'}
               aria-label={focusMode ? 'Show room sidebar' : 'Focus Mode'}
               aria-pressed={focusMode}
-              className="sr-btn-ghost hidden lg:inline-flex h-8 px-2.5 text-xs font-medium items-center gap-1.5 whitespace-nowrap"
+              className="sr-btn-icon hidden lg:inline-flex h-9 px-2.5 text-xs font-medium items-center gap-1.5 whitespace-nowrap"
               style={
                 focusMode
-                  ? { color: 'var(--brand-accent)', backgroundColor: 'var(--brand-accent-soft)' }
+                  ? { color: 'var(--brand-accent)', borderColor: 'var(--brand-accent-border)' }
                   : undefined
               }
             >
@@ -1093,40 +1077,43 @@ export function WatchRoomPage({
 
             <button
               type="button"
-              onClick={onOpenAppearance}
-              title="Appearance & Themes"
-              aria-label="Appearance and Themes"
-              className="sr-btn-ghost h-8 w-8 flex items-center justify-center"
-            >
-              <Palette className="w-4 h-4 text-[var(--brand-accent)]" />
-            </button>
-
-            <button
-              type="button"
               onClick={() => setShowRoomSettings(true)}
-              title="Room Settings"
-              aria-label="Room Settings"
-              className="sr-btn-ghost h-8 w-8 flex items-center justify-center"
+              title="Room, Personal & Theme Settings"
+              aria-label="Open Settings"
+              className="sr-btn-icon h-9 w-9 sm:w-auto sm:px-3 text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
             >
               <Settings className="w-4 h-4" />
+              <span className="hidden sm:inline">Settings</span>
             </button>
 
-            <button
-              type="button"
-              onClick={onOpenUserSettings}
-              title="User Settings"
-              aria-label="User Settings"
-              className="sr-btn-ghost h-8 w-8 hidden sm:flex items-center justify-center"
-            >
-              <SlidersHorizontal className="w-4 h-4" />
-            </button>
+            {fullscreenSupported && (
+              <button
+                type="button"
+                onClick={() => void toggleFullscreen()}
+                title={isFullscreen ? 'Exit full screen' : 'Full screen'}
+                aria-label={isFullscreen ? 'Exit full screen' : 'Enter full screen'}
+                aria-pressed={isFullscreen}
+                className="sr-btn-icon h-9 w-9 flex items-center justify-center"
+                style={
+                  isFullscreen
+                    ? { color: 'var(--brand-accent)', borderColor: 'var(--brand-accent-border)' }
+                    : undefined
+                }
+              >
+                {isFullscreen ? (
+                  <Minimize className="w-4 h-4" />
+                ) : (
+                  <Maximize className="w-4 h-4" />
+                )}
+              </button>
+            )}
 
             <button
               type="button"
               onClick={() => onLeaveRoom()}
-              title="Exit room"
-              aria-label="Exit room"
-              className="sr-btn-ghost h-8 w-8 flex items-center justify-center hover:!text-[var(--sr-danger)]"
+              title="Leave room"
+              aria-label="Leave room"
+              className="sr-btn-ghost h-9 w-9 flex items-center justify-center hover:!text-[var(--sr-danger)]"
             >
               <LogOut className="w-4 h-4" />
             </button>
@@ -1244,7 +1231,7 @@ export function WatchRoomPage({
                     ? 'lg:col-span-7'
                     : 'lg:col-span-7 xl:col-span-7'
                   : 'w-full'
-              } space-y-3 min-w-0`}
+              } flex flex-col gap-3 min-w-0`}
             >
               {/* Official YouTube Player Stage with Ambient Mode Lighting */}
               <div className="relative">
@@ -1347,12 +1334,11 @@ export function WatchRoomPage({
                         }
                         aria-label="Toggle video ambient lighting"
                         aria-pressed={preferences.ambientLighting}
-                        className="sr-btn-secondary h-8 px-2.5 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+                        className="sr-btn-ghost h-8 px-2.5 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
                         style={
                           preferences.ambientLighting
                             ? {
                                 backgroundColor: 'var(--brand-accent-soft)',
-                                borderColor: 'var(--brand-accent)',
                                 color: 'var(--brand-accent)',
                               }
                             : undefined
@@ -1367,12 +1353,11 @@ export function WatchRoomPage({
                       <button
                         type="button"
                         onClick={() => setShowLyricsPanel((v) => !v)}
-                        className="sr-btn-secondary hidden lg:inline-flex h-8 px-2.5 text-xs font-semibold items-center gap-1.5 whitespace-nowrap"
+                        className="sr-btn-ghost hidden lg:inline-flex h-8 px-2.5 text-xs font-semibold items-center gap-1.5 whitespace-nowrap"
                         style={
                           showLyricsPanel
                             ? {
                                 backgroundColor: 'var(--brand-accent-soft)',
-                                borderColor: 'var(--brand-accent)',
                                 color: 'var(--brand-accent)',
                               }
                             : undefined
@@ -1393,7 +1378,7 @@ export function WatchRoomPage({
                               disabled={!room.playback.playlistId && room.playback.playlistIndex <= 0}
                               title="Previous track"
                               aria-label="Previous track"
-                              className="sr-btn-icon h-8 w-8 flex items-center justify-center disabled:opacity-35"
+                              className="sr-btn-ghost h-8 w-8 flex items-center justify-center disabled:opacity-35"
                             >
                               <SkipBack className="w-3.5 h-3.5" />
                             </button>
@@ -1406,7 +1391,7 @@ export function WatchRoomPage({
                               }
                               title="Next track"
                               aria-label="Next track"
-                              className="sr-btn-icon h-8 w-8 flex items-center justify-center disabled:opacity-35"
+                              className="sr-btn-ghost h-8 w-8 flex items-center justify-center disabled:opacity-35"
                             >
                               <SkipForward className="w-3.5 h-3.5" />
                             </button>
@@ -1416,27 +1401,26 @@ export function WatchRoomPage({
                           type="button"
                           onClick={() => setRepeatTrack((r) => !r)}
                           title={repeatTrack ? 'Repeat track enabled' : 'Repeat current track'}
+                          aria-label={repeatTrack ? 'Disable repeat track' : 'Repeat current track'}
                           aria-pressed={repeatTrack}
-                          className="sr-btn-secondary h-8 px-2.5 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+                          className="sr-btn-ghost h-8 w-8 flex items-center justify-center"
                           style={
                             repeatTrack
                               ? {
                                   backgroundColor: 'var(--brand-accent-soft)',
-                                  borderColor: 'var(--brand-accent)',
                                   color: 'var(--brand-accent)',
                                 }
                               : undefined
                           }
                         >
                           <Repeat className="w-3.5 h-3.5" />
-                          <span className="hidden sm:inline">Repeat</span>
                         </button>
                         <button
                           type="button"
                           onClick={hostRestartPlayback}
                           title="Restart for everyone"
                           aria-label="Restart playback"
-                          className="sr-btn-icon h-8 w-8 flex items-center justify-center"
+                          className="sr-btn-ghost h-8 w-8 flex items-center justify-center"
                         >
                           <RotateCcw className="w-3.5 h-3.5" />
                         </button>
@@ -1448,7 +1432,7 @@ export function WatchRoomPage({
                         type="button"
                         onClick={forceResyncToRoom}
                         title="Re-sync playback to host"
-                        className="sr-btn-secondary h-8 px-2.5 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+                        className="sr-btn-ghost h-8 px-2.5 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
                       >
                         <RefreshCw className="w-3.5 h-3.5" />
                         Re-sync
@@ -1458,307 +1442,254 @@ export function WatchRoomPage({
                 </div>
               </div>
 
-              {/* MOBILE & TABLET LYRICS / WORKSPACE IMMEDIATELY UNDER VIDEO WHEN MEDIA IS LOADED (< lg) */}
-              {hasMedia && (
-                <div className="lg:hidden sr-panel overflow-hidden flex flex-col h-[360px] sm:h-[430px]">
-                  <div
-                    className="flex items-center border-b sr-divider overflow-x-auto shrink-0"
-                    style={{ backgroundColor: 'var(--sr-surface-2)' }}
-                  >
-                    {(
-                      [
-                        { id: 'lyrics', label: 'Lyrics', icon: Music2, count: 0 },
-                        {
-                          id: 'chat',
-                          label: 'Chat',
-                          icon: MessageSquare,
-                          count: totalChatItemsCount,
-                        },
-                        { id: 'queue', label: 'Queue', icon: ListMusic, count: room.playback.playlist.length },
-                        { id: 'people', label: 'People', icon: Users, count: onlineParticipants.length },
-                      ] as const
-                    ).map((tab) => {
-                      const TabIcon = tab.icon;
-                      const active = mobileTab === tab.id;
-                      return (
-                        <button
-                          key={tab.id}
-                          type="button"
-                          onClick={() => setMobileTab(tab.id)}
-                          className="flex-1 min-w-[78px] h-11 px-2 text-xs font-semibold inline-flex items-center justify-center gap-1.5 border-b-2 transition-colors whitespace-nowrap"
-                          style={{
-                            borderColor: active ? 'var(--brand-accent)' : 'transparent',
-                            color: active ? 'var(--sr-text)' : 'var(--sr-text-secondary)',
-                            backgroundColor: active ? 'var(--sr-surface)' : 'transparent',
-                          }}
-                        >
-                          <TabIcon
-                            className="w-3.5 h-3.5 shrink-0"
-                            style={{ color: active ? 'var(--brand-accent)' : undefined }}
-                          />
-                          <span>{tab.label}</span>
-                          {tab.count > 0 && (
-                            <span className="font-mono text-[10px] text-[var(--sr-text-muted)] tabular-nums">
-                              {tab.count}
-                            </span>
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  <div className="flex-1 min-h-0 overflow-hidden">
-                    {mobileTab === 'lyrics' && (
-                      <LyricsPanel
-                        lyrics={lyrics}
-                        loading={lyricsLoading}
-                        error={lyricsError}
-                        activeLineIndex={activeLineIndex}
-                        activeWordIndex={activeWordIndex}
-                        offsetMs={preferences.lyricsOffsetMs}
-                        fontSize={preferences.lyricsFontSize}
-                        autoScroll={preferences.lyricsAutoScroll}
-                        videoId={room.playback.videoId}
-                        trackTitle={room.playback.title}
-                        artistName={room.playback.author}
-                        liveTime={liveTime}
-                        duration={totalDuration}
-                        isHost={isHost}
-                        lyricsEnabledInRoom={room.settings.lyricsEnabled}
-                        variant="embedded"
-                        onChangeOffset={(nextOffset) =>
-                          onUpdatePreferences({ ...preferences, lyricsOffsetMs: nextOffset })
-                        }
-                        onChangeFontSize={(lyricsFontSize) =>
-                          onUpdatePreferences({ ...preferences, lyricsFontSize })
-                        }
-                        onToggleAutoScroll={(lyricsAutoScroll) =>
-                          onUpdatePreferences({ ...preferences, lyricsAutoScroll })
-                        }
-                        onManualSearch={(track, artist) => void refetchLyrics(track, artist)}
-                        onSeekToLine={isHost ? hostSeekEveryone : undefined}
-                        onToggleFullscreen={() => setFullscreenLyrics(true)}
-                      />
-                    )}
-                    {mobileTab === 'chat' && (
-                      <ChatPanel
-                        messages={room.messages}
-                        comments={room.comments}
-                        polls={roomPolls}
-                        mediaSource={activeMediaSource}
-                        currentMediaId={activeMediaIdForChat}
-                        liveTime={liveTime}
-                        selfParticipantId={selfParticipantId}
-                        hostParticipantId={room.hostParticipantId}
-                        isHost={isHost}
-                        isMuted={Boolean(selfParticipant?.isMuted)}
-                        allowChat={room.settings.allowChat}
-                        allowParticipantRequests={room.settings.allowParticipantRequests}
-                        onSendMessage={sendChatMessage}
-                        onAddComment={addVideoComment}
-                        onCreatePoll={createPoll}
-                        onVotePoll={votePoll}
-                        onClosePoll={closePoll}
-                        onJumpLocal={jumpLocallyToTimestamp}
-                        onHostSeekEveryone={hostSeekEveryone}
-                        onRequestHostSeek={(ts, note) =>
-                          sendHostRequest({ requestType: 'seek', timestamp: ts, note })
-                        }
-                        onClearChat={clearChat}
-                      />
-                    )}
-                    {mobileTab === 'queue' && (
-                      <PlaylistQueuePanel
-                        playlist={room.playback.playlist}
-                        playlistIndex={room.playback.playlistIndex}
-                        currentVideoId={room.playback.videoId}
-                        currentPlaylistId={room.playback.playlistId}
-                        isHost={isHost}
-                        canEditQueue={canEditQueue}
-                        mediaSource={activeMediaSource}
-                        onSelectIndex={handlePlayQueueIndex}
-                        onRemoveItem={handleRemoveQueueItem}
-                        onPlayPrev={handlePlayPrev}
-                        onPlayNext={handlePlayNext}
-                        onFocusAddUrl={() => mediaInputRef.current?.focus()}
-                      />
-                    )}
-                    {mobileTab === 'people' && (
-                      <ParticipantsPanel
-                        participants={room.participants}
-                        selfParticipantId={selfParticipantId}
-                        isHost={isHost}
-                        hostRequests={hostRequests}
-                        onTransferHost={transferHost}
-                        onToggleQueueAccess={setParticipantQueueAccess}
-                        onToggleMute={muteParticipant}
-                        onKick={kickParticipant}
-                        onApproveSeekRequest={handleApproveRequest}
-                        onDismissRequest={dismissHostRequest}
-                      />
-                    )}
-                  </div>
+              {/* MOBILE & TABLET LYRICS / WORKSPACE IMMEDIATELY UNDER VIDEO (< lg) */}
+              <div
+                className={`lg:hidden sr-panel overflow-hidden flex flex-col h-[360px] sm:h-[430px] ${
+                  hasMedia ? 'order-2' : 'order-4'
+                }`}
+              >
+                <div
+                  className="flex items-center border-b sr-divider overflow-x-auto shrink-0"
+                  style={{ backgroundColor: 'var(--sr-surface-2)' }}
+                >
+                  {(
+                    [
+                      { id: 'lyrics', label: 'Lyrics', icon: Music2, count: 0 },
+                      {
+                        id: 'chat',
+                        label: 'Chat',
+                        icon: MessageSquare,
+                        count: totalChatItemsCount,
+                      },
+                      { id: 'queue', label: 'Queue', icon: ListMusic, count: room.playback.playlist.length },
+                      { id: 'people', label: 'People', icon: Users, count: onlineParticipants.length },
+                    ] as const
+                  ).map((tab) => {
+                    const TabIcon = tab.icon;
+                    const active = mobileTab === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setMobileTab(tab.id)}
+                        className="flex-1 min-w-[78px] h-11 px-2 text-xs font-semibold inline-flex items-center justify-center gap-1.5 border-b-2 transition-colors whitespace-nowrap"
+                        style={{
+                          borderColor: active ? 'var(--brand-accent)' : 'transparent',
+                          color: active ? 'var(--sr-text)' : 'var(--sr-text-secondary)',
+                          backgroundColor: active ? 'var(--sr-surface)' : 'transparent',
+                        }}
+                      >
+                        <TabIcon
+                          className="w-3.5 h-3.5 shrink-0"
+                          style={{ color: active ? 'var(--brand-accent)' : undefined }}
+                        />
+                        <span>{tab.label}</span>
+                        {tab.count > 0 && (
+                          <span className="font-mono text-[10px] text-[var(--sr-text-muted)] tabular-nums">
+                            {tab.count}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
-              )}
+
+                <div className="flex-1 min-h-0 overflow-hidden">
+                  {mobileTab === 'lyrics' && (
+                    <LyricsPanel
+                      lyrics={lyrics}
+                      loading={lyricsLoading}
+                      error={lyricsError}
+                      activeLineIndex={activeLineIndex}
+                      activeWordIndex={activeWordIndex}
+                      offsetMs={preferences.lyricsOffsetMs}
+                      fontSize={preferences.lyricsFontSize}
+                      autoScroll={preferences.lyricsAutoScroll}
+                      videoId={room.playback.videoId}
+                      trackTitle={room.playback.title}
+                      artistName={room.playback.author}
+                      liveTime={liveTime}
+                      duration={totalDuration}
+                      isHost={isHost}
+                      lyricsEnabledInRoom={room.settings.lyricsEnabled}
+                      variant="embedded"
+                      onChangeOffset={(nextOffset) =>
+                        onUpdatePreferences({ ...preferences, lyricsOffsetMs: nextOffset })
+                      }
+                      onChangeFontSize={(lyricsFontSize) =>
+                        onUpdatePreferences({ ...preferences, lyricsFontSize })
+                      }
+                      onToggleAutoScroll={(lyricsAutoScroll) =>
+                        onUpdatePreferences({ ...preferences, lyricsAutoScroll })
+                      }
+                      onManualSearch={(track, artist) => void refetchLyrics(track, artist)}
+                      onSeekToLine={isHost ? hostSeekEveryone : undefined}
+                      onToggleFullscreen={() => setFullscreenLyrics(true)}
+                    />
+                  )}
+                  {mobileTab === 'chat' && (
+                    <ChatPanel
+                      messages={room.messages}
+                      comments={room.comments}
+                      polls={roomPolls}
+                      mediaSource={activeMediaSource}
+                      currentMediaId={activeMediaIdForChat}
+                      liveTime={liveTime}
+                      selfParticipantId={selfParticipantId}
+                      hostParticipantId={room.hostParticipantId}
+                      isHost={isHost}
+                      isMuted={Boolean(selfParticipant?.isMuted)}
+                      allowChat={room.settings.allowChat}
+                      allowParticipantRequests={room.settings.allowParticipantRequests}
+                      onSendMessage={sendChatMessage}
+                      onAddComment={addVideoComment}
+                      onCreatePoll={createPoll}
+                      onVotePoll={votePoll}
+                      onClosePoll={closePoll}
+                      onJumpLocal={jumpLocallyToTimestamp}
+                      onHostSeekEveryone={hostSeekEveryone}
+                      onRequestHostSeek={(ts, note) =>
+                        sendHostRequest({ requestType: 'seek', timestamp: ts, note })
+                      }
+                      onClearChat={clearChat}
+                    />
+                  )}
+                  {mobileTab === 'queue' && (
+                    <PlaylistQueuePanel
+                      playlist={room.playback.playlist}
+                      playlistIndex={room.playback.playlistIndex}
+                      currentVideoId={room.playback.videoId}
+                      currentPlaylistId={room.playback.playlistId}
+                      isHost={isHost}
+                      canEditQueue={canEditQueue}
+                      mediaSource={activeMediaSource}
+                      onSelectIndex={handlePlayQueueIndex}
+                      onRemoveItem={handleRemoveQueueItem}
+                      onPlayPrev={handlePlayPrev}
+                      onPlayNext={handlePlayNext}
+                      onFocusAddUrl={() => mediaInputRef.current?.focus()}
+                    />
+                  )}
+                  {mobileTab === 'people' && (
+                    <ParticipantsPanel
+                      participants={room.participants}
+                      selfParticipantId={selfParticipantId}
+                      isHost={isHost}
+                      hostRequests={hostRequests}
+                      onTransferHost={transferHost}
+                      onToggleQueueAccess={setParticipantQueueAccess}
+                      onToggleMute={muteParticipant}
+                      onKick={kickParticipant}
+                      onApproveSeekRequest={handleApproveRequest}
+                      onDismissRequest={dismissHostRequest}
+                    />
+                  )}
+                </div>
+              </div>
 
               {/* Subtle Inline Emoji Reactions */}
               {room.settings.allowReactions && (
-                <div className="pt-0.5 flex items-center justify-between gap-3">
+                <div className="order-3 flex items-center justify-between gap-3">
                   <ReactionBar disabled={false} onReact={(emoji) => emitReaction(emoji)} />
                 </div>
               )}
 
-              {/* Streamlined Inline Media Loader: Host Search + Link | Queue DJ Direct Add | Participant Suggest */}
+              {/* Unified Single-Row Smart Media Omnibar (Auto-detects Search vs Link — zero mode switching!) */}
               {(isHost || canEditQueue || room.settings.allowParticipantRequests) && (
-                <div className="pt-3 border-t sr-divider space-y-2.5">
+                <div className="order-3 pt-2.5 border-t sr-divider space-y-2.5">
                   <form onSubmit={handleMediaFormSubmit} className="space-y-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {/* Video / Music Source Switcher */}
-                        <div
-                          className="inline-flex items-center p-0.5 shrink-0"
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                      {/* Compact Video / Music Switcher */}
+                      <div
+                        className="inline-flex items-center p-0.5 shrink-0 self-start sm:self-auto"
+                        style={{
+                          backgroundColor: 'var(--sr-surface-2)',
+                          border: '1px solid var(--sr-border)',
+                          borderRadius: 'var(--sr-radius-control)',
+                        }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setSourceSelector('youtube')}
+                          className="h-8 px-2.5 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
                           style={{
-                            backgroundColor: 'var(--sr-surface-2)',
-                            border: '1px solid var(--sr-border)',
-                            borderRadius: 'var(--sr-radius-control)',
+                            borderRadius: 'calc(var(--sr-radius-control) - 3px)',
+                            backgroundColor:
+                              sourceSelector === 'youtube' ? 'var(--sr-surface)' : 'transparent',
+                            color:
+                              sourceSelector === 'youtube'
+                                ? 'var(--sr-text)'
+                                : 'var(--sr-text-secondary)',
                           }}
                         >
-                          <button
-                            type="button"
-                            onClick={() => setSourceSelector('youtube')}
-                            className="h-7 px-2.5 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
-                            style={{
-                              borderRadius: 'calc(var(--sr-radius-control) - 3px)',
-                              backgroundColor:
-                                sourceSelector === 'youtube' ? 'var(--sr-surface)' : 'transparent',
-                              color:
-                                sourceSelector === 'youtube'
-                                  ? 'var(--sr-text)'
-                                  : 'var(--sr-text-secondary)',
-                            }}
-                          >
-                            <Video className="w-3.5 h-3.5 text-[var(--brand-accent)]" />
-                            Video
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setSourceSelector('youtube_music')}
-                            className="h-7 px-2.5 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
-                            style={{
-                              borderRadius: 'calc(var(--sr-radius-control) - 3px)',
-                              backgroundColor:
-                                sourceSelector === 'youtube_music'
-                                  ? 'var(--brand-accent-soft)'
-                                  : 'transparent',
-                              color:
-                                sourceSelector === 'youtube_music'
-                                  ? 'var(--brand-accent)'
-                                  : 'var(--sr-text-secondary)',
-                            }}
-                          >
-                            <Music2 className="w-3.5 h-3.5" />
-                            Music
-                          </button>
-                        </div>
-
-                        {/* Host-only Search | Link Mode Switcher */}
-                        {isHost && (
-                          <div
-                            className="inline-flex items-center p-0.5 shrink-0"
-                            style={{
-                              backgroundColor: 'var(--sr-surface-2)',
-                              border: '1px solid var(--sr-border)',
-                              borderRadius: 'var(--sr-radius-control)',
-                            }}
-                          >
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setMediaInputMode('search');
-                                setMediaInputError(null);
-                              }}
-                              className="h-7 px-2.5 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
-                              style={{
-                                borderRadius: 'calc(var(--sr-radius-control) - 3px)',
-                                backgroundColor:
-                                  mediaInputMode === 'search' ? 'var(--sr-surface)' : 'transparent',
-                                color:
-                                  mediaInputMode === 'search'
-                                    ? 'var(--sr-text)'
-                                    : 'var(--sr-text-secondary)',
-                              }}
-                            >
-                              <Search className="w-3.5 h-3.5 text-[var(--brand-accent)]" />
-                              Search
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setMediaInputMode('link');
-                                setSearchError(null);
-                              }}
-                              className="h-7 px-2.5 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
-                              style={{
-                                borderRadius: 'calc(var(--sr-radius-control) - 3px)',
-                                backgroundColor:
-                                  mediaInputMode === 'link' ? 'var(--sr-surface)' : 'transparent',
-                                color:
-                                  mediaInputMode === 'link'
-                                    ? 'var(--sr-text)'
-                                    : 'var(--sr-text-secondary)',
-                              }}
-                            >
-                              <Link2 className="w-3.5 h-3.5" />
-                              Link
-                            </button>
-                          </div>
-                        )}
+                          <Video className="w-3.5 h-3.5 text-[var(--brand-accent)]" />
+                          Video
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSourceSelector('youtube_music')}
+                          className="h-8 px-2.5 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                          style={{
+                            borderRadius: 'calc(var(--sr-radius-control) - 3px)',
+                            backgroundColor:
+                              sourceSelector === 'youtube_music'
+                                ? 'var(--brand-accent-soft)'
+                                : 'transparent',
+                            color:
+                              sourceSelector === 'youtube_music'
+                                ? 'var(--brand-accent)'
+                                : 'var(--sr-text-secondary)',
+                          }}
+                        >
+                          <Music2 className="w-3.5 h-3.5" />
+                          Music
+                        </button>
                       </div>
 
-                      {!isHost && canEditQueue && (
+                      {/* Smart Omnibar Input */}
+                      <div className="relative flex-1 min-w-0">
                         <span
-                          className="inline-flex items-center gap-1 text-xs font-semibold"
-                          style={{ color: 'var(--brand-accent)' }}
+                          aria-hidden="true"
+                          className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[var(--sr-text-muted)]"
                         >
-                          <ListMusic className="w-3.5 h-3.5" />
-                          Queue DJ access enabled
+                          {isHost && !parsedSmartUrl ? (
+                            <Search className="w-3.5 h-3.5" />
+                          ) : (
+                            <Link2 className="w-3.5 h-3.5 text-[var(--brand-accent)]" />
+                          )}
                         </span>
-                      )}
-                    </div>
+                        <input
+                          ref={mediaInputRef}
+                          type="text"
+                          value={mediaUrlInput}
+                          onChange={(e) => {
+                            setMediaUrlInput(e.target.value);
+                            setMediaInputError(null);
+                            setSearchError(null);
+                          }}
+                          placeholder={
+                            isHost
+                              ? sourceSelector === 'youtube_music'
+                                ? 'Search songs or paste a YouTube Music link...'
+                                : 'Search YouTube or paste any video / playlist link...'
+                              : canEditQueue
+                                ? 'Queue DJ: paste a YouTube link to add to queue...'
+                                : 'Suggest a YouTube or YouTube Music link...'
+                          }
+                          className="sr-input w-full h-9 pl-8 pr-3 text-sm"
+                        />
+                      </div>
 
-                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                      <input
-                        ref={mediaInputRef}
-                        type="text"
-                        value={mediaUrlInput}
-                        onChange={(e) => {
-                          setMediaUrlInput(e.target.value);
-                          setMediaInputError(null);
-                          setSearchError(null);
-                        }}
-                        placeholder={
-                          isHost && mediaInputMode === 'search'
-                            ? sourceSelector === 'youtube_music'
-                              ? 'Search YouTube Music songs, artists, or albums...'
-                              : 'Search YouTube videos directly without leaving SyncRoom...'
-                            : !isHost && canEditQueue
-                              ? 'Paste any YouTube or YouTube Music link to add directly to queue...'
-                              : sourceSelector === 'youtube_music'
-                                ? 'Paste YouTube Music song, album, or playlist link...'
-                                : 'Paste YouTube video or playlist link...'
-                        }
-                        className="sr-input flex-1 min-w-0 h-9 px-3 text-sm"
-                      />
-
+                      {/* Context-Aware Primary Action(s) */}
                       <div className="flex items-center gap-1.5 shrink-0">
                         <button
                           type="submit"
-                          disabled={loadingMedia || searchLoading || !mediaUrlInput.trim()}
+                          disabled={loadingMedia || searchLoading || !trimmedMediaInput}
                           className="sr-btn-primary flex-1 sm:flex-initial h-9 px-4 text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-40 whitespace-nowrap"
                         >
                           {loadingMedia || searchLoading ? (
                             <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                          ) : isHost && mediaInputMode === 'search' ? (
+                          ) : isHost && !parsedSmartUrl ? (
                             <Search className="w-3.5 h-3.5" />
                           ) : !isHost && canEditQueue ? (
                             <Plus className="w-3.5 h-3.5" />
@@ -1766,18 +1697,18 @@ export function WatchRoomPage({
                             <Play className="w-3.5 h-3.5 fill-white" />
                           )}
                           {isHost
-                            ? mediaInputMode === 'search'
-                              ? 'Search'
-                              : 'Play'
+                            ? parsedSmartUrl
+                              ? 'Play'
+                              : 'Search'
                             : canEditQueue
                               ? 'Add to Queue'
                               : 'Suggest'}
                         </button>
 
-                        {isHost && mediaInputMode === 'link' && (
+                        {isHost && parsedSmartUrl && parsedSmartUrl.videoId && (
                           <button
                             type="button"
-                            disabled={loadingMedia || !mediaUrlInput.trim()}
+                            disabled={loadingMedia}
                             onClick={() => void loadOrQueueMedia(mediaUrlInput, 'queue')}
                             className="sr-btn-secondary flex-1 sm:flex-initial h-9 px-3 text-xs font-semibold inline-flex items-center justify-center gap-1 disabled:opacity-40 whitespace-nowrap"
                           >
@@ -1796,7 +1727,7 @@ export function WatchRoomPage({
                   </form>
 
                   {/* Host-Only Inline Search Results Tray */}
-                  {isHost && mediaInputMode === 'search' && (hasSearched || searchResults.length > 0) && (
+                  {isHost && (hasSearched || searchResults.length > 0) && (
                     <div
                       className="sr-panel overflow-hidden"
                       style={{ borderColor: 'var(--sr-border-strong)' }}
@@ -1831,7 +1762,7 @@ export function WatchRoomPage({
                         </div>
                       ) : searchResults.length === 0 ? (
                         <div className="px-4 py-6 text-center text-xs text-[var(--sr-text-muted)]">
-                          No results found. Try different keywords or switch to Link mode.
+                          No results found. Try different keywords or paste a YouTube link directly.
                         </div>
                       ) : (
                         <ul className="max-h-72 overflow-y-auto divide-y sr-divider">
@@ -1940,149 +1871,6 @@ export function WatchRoomPage({
               </div>
             )}
           </div>
-
-          {/* MOBILE & TABLET COMPACT TABBED WORKSPACE WHEN ROOM IS EMPTY (< lg) */}
-          {!hasMedia && (
-            <div className="lg:hidden sr-panel overflow-hidden flex flex-col h-[380px]">
-              <div
-                className="flex items-center border-b sr-divider overflow-x-auto shrink-0"
-                style={{ backgroundColor: 'var(--sr-surface-2)' }}
-              >
-                {(
-                  [
-                    { id: 'lyrics', label: 'Lyrics', icon: Music2, count: 0 },
-                    {
-                      id: 'chat',
-                      label: 'Chat',
-                      icon: MessageSquare,
-                      count: totalChatItemsCount,
-                    },
-                    { id: 'queue', label: 'Queue', icon: ListMusic, count: room.playback.playlist.length },
-                    { id: 'people', label: 'People', icon: Users, count: onlineParticipants.length },
-                  ] as const
-                ).map((tab) => {
-                  const TabIcon = tab.icon;
-                  const active = mobileTab === tab.id;
-                  return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => setMobileTab(tab.id)}
-                      className="flex-1 min-w-[78px] h-11 px-2 text-xs font-semibold inline-flex items-center justify-center gap-1.5 border-b-2 transition-colors whitespace-nowrap"
-                      style={{
-                        borderColor: active ? 'var(--brand-accent)' : 'transparent',
-                        color: active ? 'var(--sr-text)' : 'var(--sr-text-secondary)',
-                        backgroundColor: active ? 'var(--sr-surface)' : 'transparent',
-                      }}
-                    >
-                      <TabIcon
-                        className="w-3.5 h-3.5 shrink-0"
-                        style={{ color: active ? 'var(--brand-accent)' : undefined }}
-                      />
-                      <span>{tab.label}</span>
-                      {tab.count > 0 && (
-                        <span className="font-mono text-[10px] text-[var(--sr-text-muted)] tabular-nums">
-                          {tab.count}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div className="flex-1 min-h-0 overflow-hidden">
-                {mobileTab === 'lyrics' && (
-                  <LyricsPanel
-                    lyrics={lyrics}
-                    loading={lyricsLoading}
-                    error={lyricsError}
-                    activeLineIndex={activeLineIndex}
-                    activeWordIndex={activeWordIndex}
-                    offsetMs={preferences.lyricsOffsetMs}
-                    fontSize={preferences.lyricsFontSize}
-                    autoScroll={preferences.lyricsAutoScroll}
-                    videoId={room.playback.videoId}
-                    trackTitle={room.playback.title}
-                    artistName={room.playback.author}
-                    liveTime={liveTime}
-                    duration={totalDuration}
-                    isHost={isHost}
-                    lyricsEnabledInRoom={room.settings.lyricsEnabled}
-                    variant="embedded"
-                    onChangeOffset={(nextOffset) =>
-                      onUpdatePreferences({ ...preferences, lyricsOffsetMs: nextOffset })
-                    }
-                    onChangeFontSize={(lyricsFontSize) =>
-                      onUpdatePreferences({ ...preferences, lyricsFontSize })
-                    }
-                    onToggleAutoScroll={(lyricsAutoScroll) =>
-                      onUpdatePreferences({ ...preferences, lyricsAutoScroll })
-                    }
-                    onManualSearch={(track, artist) => void refetchLyrics(track, artist)}
-                    onSeekToLine={isHost ? hostSeekEveryone : undefined}
-                    onToggleFullscreen={() => setFullscreenLyrics(true)}
-                  />
-                )}
-                {mobileTab === 'chat' && (
-                  <ChatPanel
-                    messages={room.messages}
-                    comments={room.comments}
-                    polls={roomPolls}
-                    mediaSource={activeMediaSource}
-                    currentMediaId={activeMediaIdForChat}
-                    liveTime={liveTime}
-                    selfParticipantId={selfParticipantId}
-                    hostParticipantId={room.hostParticipantId}
-                    isHost={isHost}
-                    isMuted={Boolean(selfParticipant?.isMuted)}
-                    allowChat={room.settings.allowChat}
-                    allowParticipantRequests={room.settings.allowParticipantRequests}
-                    onSendMessage={sendChatMessage}
-                    onAddComment={addVideoComment}
-                    onCreatePoll={createPoll}
-                    onVotePoll={votePoll}
-                    onClosePoll={closePoll}
-                    onJumpLocal={jumpLocallyToTimestamp}
-                    onHostSeekEveryone={hostSeekEveryone}
-                    onRequestHostSeek={(ts, note) =>
-                      sendHostRequest({ requestType: 'seek', timestamp: ts, note })
-                    }
-                    onClearChat={clearChat}
-                  />
-                )}
-                {mobileTab === 'queue' && (
-                  <PlaylistQueuePanel
-                    playlist={room.playback.playlist}
-                    playlistIndex={room.playback.playlistIndex}
-                    currentVideoId={room.playback.videoId}
-                    currentPlaylistId={room.playback.playlistId}
-                    isHost={isHost}
-                    canEditQueue={canEditQueue}
-                    mediaSource={activeMediaSource}
-                    onSelectIndex={handlePlayQueueIndex}
-                    onRemoveItem={handleRemoveQueueItem}
-                    onPlayPrev={handlePlayPrev}
-                    onPlayNext={handlePlayNext}
-                    onFocusAddUrl={() => mediaInputRef.current?.focus()}
-                  />
-                )}
-                {mobileTab === 'people' && (
-                  <ParticipantsPanel
-                    participants={room.participants}
-                    selfParticipantId={selfParticipantId}
-                    isHost={isHost}
-                    hostRequests={hostRequests}
-                    onTransferHost={transferHost}
-                    onToggleQueueAccess={setParticipantQueueAccess}
-                    onToggleMute={muteParticipant}
-                    onKick={kickParticipant}
-                    onApproveSeekRequest={handleApproveRequest}
-                    onDismissRequest={dismissHostRequest}
-                  />
-                )}
-              </div>
-            </div>
-          )}
         </main>
 
         {/* COLLAPSIBLE UNIFIED RIGHT SIDEBAR (Desktop: Chat + Timestamps / Queue / People) */}
@@ -2265,13 +2053,17 @@ export function WatchRoomPage({
         </div>
       )}
 
-      {/* Room Settings Modal */}
+      {/* Unified Room, Personal & Theme Settings Modal */}
       <RoomSettingsModal
         open={showRoomSettings}
         roomName={room.roomName}
         roomCode={room.roomCode}
         settings={room.settings}
         isHost={isHost}
+        preferences={preferences}
+        onUpdatePreferences={onUpdatePreferences}
+        onOpenAppearance={onOpenAppearance}
+        onOpenAccountSettings={onOpenUserSettings}
         onClose={() => setShowRoomSettings(false)}
         onSave={updateRoomSettings}
         onCloseRoom={() => {

@@ -94,12 +94,11 @@ export function SubtitlesPopover({
                 ? 'No captions available for this video'
                 : 'Video subtitles (CC)'
         }
-        className="sr-btn-secondary h-8 px-2.5 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-40"
+        className="sr-btn-ghost h-8 px-2.5 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-40"
         style={
           isCaptionsOn
             ? {
                 backgroundColor: 'var(--brand-accent-soft)',
-                borderColor: 'var(--brand-accent)',
                 color: 'var(--brand-accent)',
               }
             : undefined
