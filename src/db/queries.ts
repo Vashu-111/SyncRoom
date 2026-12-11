@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { and, asc, desc, eq, gt, lt } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, lt, or } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
   messages,
@@ -23,7 +23,8 @@ import type {
 
 // Safe alphanumeric alphabet omitting visually ambiguous characters (0, O, 1, I)
 const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-const ROOM_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours inactivity TTL
+const ROOM_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours max inactivity TTL
+const ABANDONED_EMPTY_ROOM_MS = 15 * 60 * 1000; // 15 minutes with 0 online participants
 
 export function hashSessionToken(rawToken: string): string {
   return crypto.createHash('sha256').update(rawToken).digest('hex');
@@ -66,12 +67,66 @@ export async function getOrCreateUser(uid: string, email: string, displayName?: 
   }
 }
 
-export async function cleanupExpiredRooms(): Promise<void> {
+export async function cleanupExpiredRooms(): Promise<number> {
   try {
     const now = new Date();
-    await db.delete(rooms).where(lt(rooms.expiresAt, now));
+    // 1. Delete expired or already-closed rooms immediately (cascades participants, chat, comments, settings)
+    const deletedExpiredOrClosed = await db
+      .delete(rooms)
+      .where(or(lt(rooms.expiresAt, now), eq(rooms.isClosed, true)))
+      .returning({ id: rooms.id });
+
+    // 2. Delete abandoned rooms that have been idle for >15 min with zero online participants
+    const staleCutoff = new Date(now.getTime() - ABANDONED_EMPTY_ROOM_MS);
+    const candidateRooms = await db
+      .select({ id: rooms.id })
+      .from(rooms)
+      .where(lt(rooms.updatedAt, staleCutoff));
+
+    let deletedAbandoned = 0;
+    for (const candidate of candidateRooms) {
+      const onlineRows = await db
+        .select({ id: roomParticipants.id })
+        .from(roomParticipants)
+        .where(and(eq(roomParticipants.roomId, candidate.id), eq(roomParticipants.isOnline, true)))
+        .limit(1);
+
+      if (onlineRows.length === 0) {
+        await db.delete(rooms).where(eq(rooms.id, candidate.id));
+        deletedAbandoned++;
+      }
+    }
+
+    return deletedExpiredOrClosed.length + deletedAbandoned;
   } catch (error) {
     console.error('Expired rooms cleanup error:', error);
+    return 0;
+  }
+}
+
+export async function deleteRoomInDb(roomId: string): Promise<void> {
+  try {
+    await db.delete(rooms).where(eq(rooms.id, roomId));
+  } catch (error) {
+    console.error('Database deleteRoom failed:', error);
+  }
+}
+
+export async function deleteRoomIfEmptyInDb(roomId: string): Promise<boolean> {
+  try {
+    const onlineRows = await db
+      .select({ id: roomParticipants.id })
+      .from(roomParticipants)
+      .where(and(eq(roomParticipants.roomId, roomId), eq(roomParticipants.isOnline, true)))
+      .limit(1);
+
+    if (onlineRows.length > 0) return false;
+
+    const deleted = await db.delete(rooms).where(eq(rooms.id, roomId)).returning({ id: rooms.id });
+    return deleted.length > 0;
+  } catch (error) {
+    console.error('Database deleteRoomIfEmpty failed:', error);
+    return false;
   }
 }
 
@@ -188,6 +243,7 @@ export async function joinRoomInDb(params: {
   roomCode: string;
   displayName: string;
   firebaseUserId?: number | null;
+  previousSessionToken?: string | null;
 }) {
   try {
     const room = await getActiveRoomByCode(params.roomCode);
@@ -205,8 +261,82 @@ export async function joinRoomInDb(params: {
 
     const settings = settingsRows[0];
     const maxParticipants = settings?.maxParticipants ?? 25;
+
+    // 1. Reclaim existing participant by same-device session token OR signed-in Firebase account
+    let reclaimTarget = null as (typeof existingParticipants)[number] | null;
+    if (params.previousSessionToken) {
+      const prevHash = hashSessionToken(params.previousSessionToken);
+      reclaimTarget = existingParticipants.find((p) => p.sessionTokenHash === prevHash) ?? null;
+    }
+    if (!reclaimTarget && params.firebaseUserId) {
+      const userMatches = existingParticipants.filter((p) => p.userId === params.firebaseUserId);
+      reclaimTarget = userMatches.find((p) => p.isHost) ?? userMatches[0] ?? null;
+    }
+
+    const isOriginalRoomOwner = Boolean(
+      params.firebaseUserId && room.hostUserId && room.hostUserId === params.firebaseUserId,
+    );
+
+    if (reclaimTarget) {
+      const rawSessionToken = generateSessionToken();
+      const sessionTokenHash = hashSessionToken(rawSessionToken);
+      const shouldBeHost = reclaimTarget.isHost || isOriginalRoomOwner;
+      let hostRestored = false;
+
+      if (shouldBeHost && !reclaimTarget.isHost) {
+        await db
+          .update(roomParticipants)
+          .set({ isHost: false })
+          .where(eq(roomParticipants.roomId, room.id));
+        await db
+          .update(rooms)
+          .set({ hostParticipantId: reclaimTarget.id, updatedAt: new Date() })
+          .where(eq(rooms.id, room.id));
+        hostRestored = true;
+      }
+
+      // Clean up any duplicate offline rows belonging to the exact same Firebase user in this room
+      if (params.firebaseUserId) {
+        const duplicateRows = existingParticipants.filter(
+          (p) => p.userId === params.firebaseUserId && p.id !== reclaimTarget!.id && !p.isOnline,
+        );
+        for (const dup of duplicateRows) {
+          await db.delete(roomParticipants).where(eq(roomParticipants.id, dup.id));
+        }
+      }
+
+      await db
+        .update(roomParticipants)
+        .set({
+          sessionTokenHash,
+          userId: params.firebaseUserId ?? reclaimTarget.userId,
+          isHost: shouldBeHost,
+          isOnline: true,
+          lastSeenAt: new Date(),
+        })
+        .where(eq(roomParticipants.id, reclaimTarget.id));
+
+      await db
+        .update(rooms)
+        .set({ updatedAt: new Date(), expiresAt: new Date(Date.now() + ROOM_TTL_MS) })
+        .where(eq(rooms.id, room.id));
+
+      const snapshot = await getRoomSnapshotByCode(room.roomCode);
+      if (!snapshot) {
+        return { error: 'Unable to load room state after rejoining.', status: 500 as const };
+      }
+
+      return {
+        room: snapshot,
+        participantId: reclaimTarget.id,
+        displayName: reclaimTarget.displayName,
+        sessionToken: rawSessionToken,
+        hostRestored,
+      };
+    }
+
     const onlineCount = existingParticipants.filter((p) => p.isOnline).length;
-    if (onlineCount >= maxParticipants) {
+    if (onlineCount >= maxParticipants && !isOriginalRoomOwner) {
       return { error: `This room is full (${maxParticipants} participants max).`, status: 403 as const };
     }
 
@@ -225,20 +355,31 @@ export async function joinRoomInDb(params: {
     const rawSessionToken = generateSessionToken();
     const sessionTokenHash = hashSessionToken(rawSessionToken);
 
+    if (isOriginalRoomOwner) {
+      await db
+        .update(roomParticipants)
+        .set({ isHost: false })
+        .where(eq(roomParticipants.roomId, room.id));
+    }
+
     await db.insert(roomParticipants).values({
       id: participantId,
       roomId: room.id,
       sessionTokenHash,
       userId: params.firebaseUserId ?? null,
       displayName: finalName,
-      isHost: false,
+      isHost: isOriginalRoomOwner,
       isMuted: false,
       isOnline: true,
     });
 
     await db
       .update(rooms)
-      .set({ updatedAt: new Date(), expiresAt: new Date(Date.now() + ROOM_TTL_MS) })
+      .set({
+        ...(isOriginalRoomOwner ? { hostParticipantId: participantId } : {}),
+        updatedAt: new Date(),
+        expiresAt: new Date(Date.now() + ROOM_TTL_MS),
+      })
       .where(eq(rooms.id, room.id));
 
     const snapshot = await getRoomSnapshotByCode(room.roomCode);
@@ -251,6 +392,7 @@ export async function joinRoomInDb(params: {
       participantId,
       displayName: finalName,
       sessionToken: rawSessionToken,
+      hostRestored: isOriginalRoomOwner,
     };
   } catch (error) {
     console.error('Database joinRoom failed:', error);
@@ -774,13 +916,34 @@ export async function updateRoomSettingsInDb(
 
 export async function closeRoomInDb(roomId: string): Promise<void> {
   try {
-    await db
-      .update(rooms)
-      .set({ isClosed: true, playbackState: 'paused', updatedAt: new Date() })
-      .where(eq(rooms.id, roomId));
+    // Delete closed rooms immediately so old sessions do not accumulate in DB or "Your active rooms"
+    await db.delete(rooms).where(eq(rooms.id, roomId));
   } catch (error) {
     console.error('Database closeRoom failed:', error);
     throw new Error('Could not close room.', { cause: error });
+  }
+}
+
+export async function closeUserHostedRoomInDb(
+  roomCode: string,
+  firebaseUid: string,
+): Promise<{ closed: boolean; roomId?: string }> {
+  try {
+    const rows = await db
+      .select({ id: rooms.id })
+      .from(rooms)
+      .innerJoin(users, eq(rooms.hostUserId, users.id))
+      .where(and(eq(rooms.roomCode, roomCode), eq(users.uid, firebaseUid)))
+      .limit(1);
+
+    const target = rows[0];
+    if (!target) return { closed: false };
+
+    await db.delete(rooms).where(eq(rooms.id, target.id));
+    return { closed: true, roomId: target.id };
+  } catch (error) {
+    console.error('Database closeUserHostedRoom failed:', error);
+    throw new Error('Could not close hosted room.', { cause: error });
   }
 }
 

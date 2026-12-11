@@ -7,7 +7,9 @@ import {
   Crown,
   ListMusic,
   LogOut,
+  Maximize,
   MessageSquare,
+  Minimize,
   Music2,
   Palette,
   PanelRightClose,
@@ -21,11 +23,13 @@ import {
   SkipBack,
   SkipForward,
   SlidersHorizontal,
+  Sparkles,
   Users,
   Video,
   WifiOff,
 } from 'lucide-react';
 import { BrandMark } from '../components/common/BrandMark.tsx';
+import { PWAInstallButton } from '../components/common/PWAInstallButton.tsx';
 import { YouTubePlayer } from '../components/player/YouTubePlayer.tsx';
 import { SubtitlesPopover } from '../components/player/SubtitlesPopover.tsx';
 import { FloatingReactionsOverlay } from '../components/reactions/FloatingReactionsOverlay.tsx';
@@ -36,6 +40,7 @@ import { ParticipantsPanel } from '../components/room/ParticipantsPanel.tsx';
 import { LyricsPanel } from '../components/lyrics/LyricsPanel.tsx';
 import { PlaylistQueuePanel } from '../components/playlist/PlaylistQueuePanel.tsx';
 import { RoomSettingsModal } from '../components/room/RoomSettingsModal.tsx';
+import { useFullscreen } from '../hooks/useFullscreen.ts';
 import { useRoomConnection } from '../hooks/useRoomConnection.ts';
 import { usePlaybackSync } from '../hooks/usePlaybackSync.ts';
 import { useLyrics } from '../hooks/useLyrics.ts';
@@ -101,6 +106,7 @@ export function WatchRoomPage({
   const [showRoomSettings, setShowRoomSettings] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [graceSecondsLeft, setGraceSecondsLeft] = useState<number | null>(null);
+  const { isFullscreen, isSupported: fullscreenSupported, toggleFullscreen } = useFullscreen();
 
   repeatTrackRef.current = repeatTrack;
 
@@ -115,6 +121,7 @@ export function WatchRoomPage({
     hostRequests,
     toast,
     showToast,
+    optimisticUpdatePlayback,
     publishPlaybackUpdate,
     sendChatMessage,
     clearChat,
@@ -161,63 +168,84 @@ export function WatchRoomPage({
 
   const pendingPlaylistStartVideoIdRef = useRef<string | null>(null);
   const playlistHydrationRunRef = useRef<number>(0);
+  const latestPlaybackRef = useRef(room?.playback ?? null);
+  latestPlaybackRef.current = room?.playback ?? null;
+
+  const resolveCurrentQueueIndex = useCallback((): number => {
+    const pb = latestPlaybackRef.current;
+    if (!pb || pb.playlist.length === 0) return -1;
+    if (
+      pb.playlistIndex >= 0 &&
+      pb.playlistIndex < pb.playlist.length &&
+      (!pb.videoId || pb.playlist[pb.playlistIndex].videoId === pb.videoId)
+    ) {
+      return pb.playlistIndex;
+    }
+    if (pb.videoId) {
+      const idx = pb.playlist.findIndex((item) => item.videoId === pb.videoId);
+      if (idx >= 0) return idx;
+    }
+    return Math.max(0, Math.min(pb.playlist.length - 1, pb.playlistIndex));
+  }, []);
 
   const handlePlayQueueIndex = useCallback(
     (index: number) => {
-      if (!room || !isHost) return;
-      const item = room.playback.playlist[index];
+      const pb = latestPlaybackRef.current;
+      if (!pb || !isHost) return;
+      const item = pb.playlist[index];
       if (!item) return;
-      const keepNativePlaylist =
-        Boolean(room.playback.playlistId) && item.id.startsWith(`${room.playback.playlistId}-`);
-      if (keepNativePlaylist && playerRef.current) {
-        try {
-          playerRef.current.playVideoAt(index);
-        } catch {
-          // ignore
-        }
-      }
-      publishPlaybackUpdate({
+
+      // Single source of truth: always play the exact videoId directly (playlistId: null)
+      const nextPatch = {
         mediaSource: item.source,
         videoId: item.videoId,
-        playlistId: keepNativePlaylist ? room.playback.playlistId : null,
+        playlistId: null,
         title: item.title,
         author: item.author,
         duration: item.duration ?? null,
         position: 0,
-        state: 'playing',
+        state: 'playing' as const,
         playlistIndex: index,
-      });
+      };
+      optimisticUpdatePlayback(nextPatch);
+      publishPlaybackUpdate(nextPatch);
     },
-    [room, isHost, publishPlaybackUpdate],
+    [isHost, optimisticUpdatePlayback, publishPlaybackUpdate],
   );
 
   const handleNativePlaylistLoaded = useCallback(
     (playlistId: string, videoIds: string[], currentIndex: number) => {
-      if (!room || !isHost) return;
+      const pb = latestPlaybackRef.current;
+      if (!pb || !isHost) return;
       const runId = ++playlistHydrationRunRef.current;
-      const cappedIds = videoIds.slice(0, 50);
-      const source = room.playback.mediaSource;
+
+      // Deduplicate while preserving playlist order (capped at 50 tracks)
+      const uniqueIds: string[] = [];
+      const seen = new Set<string>();
+      for (const vid of videoIds) {
+        if (!seen.has(vid)) {
+          seen.add(vid);
+          uniqueIds.push(vid);
+          if (uniqueIds.length >= 50) break;
+        }
+      }
+      if (uniqueIds.length === 0) return;
+
+      const source = pb.mediaSource;
       const authorFallback = source === 'youtube_music' ? 'YouTube Music' : 'YouTube';
       const addedBy = selfParticipant?.displayName ?? 'Host';
 
-      // If the user linked a specific song inside a playlist (watch?v=XYZ&list=PL...), jump straight to it
-      let effectiveIndex = Math.max(0, Math.min(cappedIds.length - 1, currentIndex));
+      // Start on the linked track if user pasted watch?v=XYZ&list=PL..., otherwise start at track 0
+      let effectiveIndex = Math.max(0, Math.min(uniqueIds.length - 1, currentIndex));
       const targetVid = pendingPlaylistStartVideoIdRef.current;
       pendingPlaylistStartVideoIdRef.current = null;
       if (targetVid) {
-        const foundIdx = cappedIds.indexOf(targetVid);
-        if (foundIdx >= 0 && foundIdx !== effectiveIndex) {
-          effectiveIndex = foundIdx;
-          try {
-            playerRef.current?.playVideoAt(foundIdx);
-          } catch {
-            // ignore
-          }
-        }
+        const foundIdx = uniqueIds.indexOf(targetVid);
+        effectiveIndex = foundIdx >= 0 ? foundIdx : 0;
       }
 
       const activeVideoData = playerRef.current?.getVideoData?.();
-      const initialItems: PlaylistItem[] = cappedIds.map((vid, idx) => {
+      const initialItems: PlaylistItem[] = uniqueIds.map((vid, idx) => {
         const isCurrent = idx === effectiveIndex && activeVideoData?.video_id === vid;
         return {
           id: `${playlistId}-${idx}-${vid}`,
@@ -229,46 +257,97 @@ export function WatchRoomPage({
         };
       });
 
-      publishPlaybackUpdate({
+      const startItem = initialItems[effectiveIndex];
+
+      // Immediately transition out of YouTube's opaque internal playlist into deterministic Queue playback (playlistId: null)
+      const switchPatch = {
+        mediaSource: source,
+        videoId: startItem.videoId,
+        playlistId: null,
+        title: startItem.title,
+        author: startItem.author,
+        duration: null,
+        position: 0,
+        state: 'playing' as const,
         playlist: initialItems,
         playlistIndex: effectiveIndex,
-      });
+      };
+      optimisticUpdatePlayback(switchPatch);
+      publishPlaybackUpdate(switchPatch);
 
-      // Hydrate real song/video titles and artists via official YouTube oEmbed in small batches
+      // Hydrate real song titles & artists via official YouTube oEmbed (non-destructively merged against latest queue)
       void (async () => {
-        const hydrated = [...initialItems];
-        const BATCH_SIZE = 4;
-        for (let i = 0; i < hydrated.length; i += BATCH_SIZE) {
+        const metaMap = new Map<string, { title: string; author: string }>();
+
+        // 1. Resolve starting track immediately so title & synchronized lyrics match right away
+        try {
+          const startMeta = await fetchVideoMetadata(startItem.videoId);
           if (playlistHydrationRunRef.current !== runId) return;
-          const slice = hydrated.slice(i, i + BATCH_SIZE);
+          metaMap.set(startItem.id, { title: startMeta.title, author: startMeta.author });
+          const curPb = latestPlaybackRef.current;
+          if (curPb) {
+            const merged = curPb.playlist.map((it) => {
+              const m = metaMap.get(it.id);
+              return m ? { ...it, title: m.title, author: m.author } : it;
+            });
+            const stillOnStart = curPb.videoId === startItem.videoId;
+            const patch = {
+              playlist: merged,
+              ...(stillOnStart ? { title: startMeta.title, author: startMeta.author } : {}),
+            };
+            optimisticUpdatePlayback(patch);
+            publishPlaybackUpdate(patch);
+          }
+        } catch {
+          // ignore
+        }
+
+        // 2. Hydrate remaining tracks in gentle batches of 5 without ever resurrecting deleted items
+        const remaining = initialItems.filter((it) => it.id !== startItem.id);
+        const BATCH_SIZE = 5;
+        for (let i = 0; i < remaining.length; i += BATCH_SIZE) {
+          if (playlistHydrationRunRef.current !== runId) return;
+          const slice = remaining.slice(i, i + BATCH_SIZE);
           await Promise.all(
-            slice.map(async (item, offset) => {
-              const targetIdx = i + offset;
+            slice.map(async (item) => {
               try {
                 const meta = await fetchVideoMetadata(item.videoId);
-                hydrated[targetIdx] = {
-                  ...hydrated[targetIdx],
-                  title: meta.title || hydrated[targetIdx].title,
-                  author: meta.author || hydrated[targetIdx].author,
-                };
+                metaMap.set(item.id, { title: meta.title, author: meta.author });
               } catch {
-                // Keep fallback label if oEmbed fails for an item
+                // Keep fallback label if oEmbed fails
               }
             }),
           );
           if (playlistHydrationRunRef.current !== runId) return;
-          // Push progressive updates after the first batch, every 12 tracks, and at completion
-          if (i === 0 || i % 12 === 0 || i + BATCH_SIZE >= hydrated.length) {
-            publishPlaybackUpdate({ playlist: [...hydrated] });
+          const curPb = latestPlaybackRef.current;
+          if (!curPb) return;
+          // Push updates on first batch, every 10 items, and final batch — strictly merging into current queue
+          if (i === 0 || i % 10 === 0 || i + BATCH_SIZE >= remaining.length) {
+            const merged = curPb.playlist.map((it) => {
+              const m = metaMap.get(it.id);
+              return m ? { ...it, title: m.title, author: m.author } : it;
+            });
+            const activeItem = merged.find((it) => it.videoId === curPb.videoId);
+            const shouldRefreshActiveTitle =
+              activeItem && curPb.title && /^Track \d+$/.test(curPb.title);
+            const patch = {
+              playlist: merged,
+              ...(shouldRefreshActiveTitle
+                ? { title: activeItem.title, author: activeItem.author }
+                : {}),
+            };
+            optimisticUpdatePlayback(patch);
+            publishPlaybackUpdate(patch);
           }
         }
       })();
     },
-    [room, isHost, selfParticipant?.displayName, publishPlaybackUpdate],
+    [isHost, selfParticipant?.displayName, optimisticUpdatePlayback, publishPlaybackUpdate],
   );
 
   const handleMediaAdvance = useCallback(() => {
-    if (!room || !isHost) return;
+    const pb = latestPlaybackRef.current;
+    if (!pb || !isHost) return;
     if (repeatTrackRef.current && playerRef.current) {
       try {
         playerRef.current.seekTo(0, true);
@@ -282,15 +361,16 @@ export function WatchRoomPage({
       });
       return;
     }
-    // Native YouTube / YouTube Music playlists advance tracks automatically inside the official player
-    if (room.playback.playlistId) {
+    // Fallback only if an unextracted native playlist is still active
+    if (pb.playlistId && pb.playlist.length === 0) {
       return;
     }
-    const nextIdx = room.playback.playlistIndex + 1;
-    if (nextIdx < room.playback.playlist.length) {
+    const curIdx = resolveCurrentQueueIndex();
+    const nextIdx = curIdx + 1;
+    if (nextIdx >= 0 && nextIdx < pb.playlist.length) {
       handlePlayQueueIndex(nextIdx);
     }
-  }, [room, isHost, handlePlayQueueIndex, publishPlaybackUpdate]);
+  }, [isHost, resolveCurrentQueueIndex, handlePlayQueueIndex, publishPlaybackUpdate]);
 
   const {
     liveTime,
@@ -517,49 +597,102 @@ export function WatchRoomPage({
   };
 
   const handleRemoveQueueItem = (itemId: string) => {
-    if (!room || !isHost) return;
-    const idx = room.playback.playlist.findIndex((i) => i.id === itemId);
+    const pb = latestPlaybackRef.current;
+    if (!pb || !isHost) return;
+    const idx = pb.playlist.findIndex((i) => i.id === itemId);
     if (idx === -1) return;
-    const nextQueue = room.playback.playlist.filter((i) => i.id !== itemId);
+
+    const currentIdx = resolveCurrentQueueIndex();
+    const isRemovingCurrent = idx === currentIdx && pb.playlist[idx]?.videoId === pb.videoId;
+    const nextQueue = pb.playlist.filter((i) => i.id !== itemId);
+
+    if (nextQueue.length === 0) {
+      const emptyPatch = {
+        playlist: [],
+        playlistIndex: 0,
+        ...(isRemovingCurrent
+          ? {
+              videoId: null,
+              playlistId: null,
+              title: null,
+              author: null,
+              duration: null,
+              position: 0,
+              state: 'idle' as const,
+            }
+          : {}),
+      };
+      optimisticUpdatePlayback(emptyPatch);
+      publishPlaybackUpdate(emptyPatch);
+      return;
+    }
+
+    if (isRemovingCurrent) {
+      const nextIdx = Math.min(idx, nextQueue.length - 1);
+      const nextItem = nextQueue[nextIdx];
+      const patch = {
+        playlist: nextQueue,
+        playlistIndex: nextIdx,
+        mediaSource: nextItem.source,
+        videoId: nextItem.videoId,
+        playlistId: null,
+        title: nextItem.title,
+        author: nextItem.author,
+        duration: nextItem.duration ?? null,
+        position: 0,
+        state: 'playing' as const,
+      };
+      optimisticUpdatePlayback(patch);
+      publishPlaybackUpdate(patch);
+      return;
+    }
+
     const nextIndex = Math.max(
       0,
-      Math.min(
-        nextQueue.length - 1,
-        idx < room.playback.playlistIndex
-          ? room.playback.playlistIndex - 1
-          : room.playback.playlistIndex,
-      ),
+      Math.min(nextQueue.length - 1, idx < currentIdx ? currentIdx - 1 : currentIdx),
     );
-    publishPlaybackUpdate({ playlist: nextQueue, playlistIndex: nextIndex });
+    const patch = { playlist: nextQueue, playlistIndex: nextIndex };
+    optimisticUpdatePlayback(patch);
+    publishPlaybackUpdate(patch);
   };
 
   const handlePlayPrev = () => {
-    if (!room || !isHost) return;
-    if (room.playback.playlistId && playerRef.current) {
+    const pb = latestPlaybackRef.current;
+    if (!pb || !isHost) return;
+    if (pb.playlist.length > 0) {
+      const curIdx = resolveCurrentQueueIndex();
+      if (curIdx > 0) {
+        handlePlayQueueIndex(curIdx - 1);
+      } else {
+        hostRestartPlayback();
+      }
+      return;
+    }
+    if (pb.playlistId && playerRef.current) {
       try {
         playerRef.current.previousVideo();
       } catch {
         // ignore
       }
-      return;
-    }
-    if (room.playback.playlistIndex > 0) {
-      handlePlayQueueIndex(room.playback.playlistIndex - 1);
     }
   };
 
   const handlePlayNext = () => {
-    if (!room || !isHost) return;
-    if (room.playback.playlistId && playerRef.current) {
+    const pb = latestPlaybackRef.current;
+    if (!pb || !isHost) return;
+    if (pb.playlist.length > 0) {
+      const curIdx = resolveCurrentQueueIndex();
+      if (curIdx >= 0 && curIdx + 1 < pb.playlist.length) {
+        handlePlayQueueIndex(curIdx + 1);
+      }
+      return;
+    }
+    if (pb.playlistId && playerRef.current) {
       try {
         playerRef.current.nextVideo();
       } catch {
         // ignore
       }
-      return;
-    }
-    if (room.playback.playlistIndex < room.playback.playlist.length - 1) {
-      handlePlayQueueIndex(room.playback.playlistIndex + 1);
     }
   };
 
@@ -598,8 +731,6 @@ export function WatchRoomPage({
   const hostParticipant = room.participants.find((p) => p.isHost);
   const hasMedia = Boolean(room.playback.videoId || room.playback.playlistId);
   const totalDuration = duration || room.playback.duration || 0;
-  const progressPct =
-    totalDuration > 0 ? Math.min(100, Math.max(0, (liveTime / totalDuration) * 100)) : 0;
 
   const isSplitLyricsActive = Boolean(showLyricsPanel && room.settings.lyricsEnabled);
 
@@ -695,6 +826,31 @@ export function WatchRoomPage({
 
           {/* Right: Compact Utility Controls */}
           <div className="flex items-center gap-1 shrink-0">
+            <PWAInstallButton compact />
+
+            {/* Full-Screen Browser Toggle (Hides Chrome tabs & URL bar) */}
+            {fullscreenSupported && (
+              <button
+                type="button"
+                onClick={() => void toggleFullscreen()}
+                title={isFullscreen ? 'Exit full screen' : 'Full screen app'}
+                aria-label={isFullscreen ? 'Exit full screen' : 'Enter full screen'}
+                aria-pressed={isFullscreen}
+                className="sr-btn-ghost h-8 w-8 flex items-center justify-center"
+                style={
+                  isFullscreen
+                    ? { color: 'var(--brand-accent)', backgroundColor: 'var(--brand-accent-soft)' }
+                    : undefined
+                }
+              >
+                {isFullscreen ? (
+                  <Minimize className="w-4 h-4" />
+                ) : (
+                  <Maximize className="w-4 h-4" />
+                )}
+              </button>
+            )}
+
             {/* Focus Mode Sidebar Collapse Toggle (Desktop) */}
             <button
               type="button"
@@ -798,7 +954,7 @@ export function WatchRoomPage({
       {/* Main Responsive Workspace */}
       <div className="flex-1 w-full max-w-[1680px] mx-auto flex flex-col lg:flex-row min-h-0">
         {/* PRIMARY MEDIA + SPLIT-STAGE LYRICS WORKSPACE */}
-        <main className="flex-1 min-w-0 p-3 sm:p-5 space-y-4 overflow-y-auto">
+        <main className="flex-1 min-w-0 p-3 sm:p-5 space-y-3.5 overflow-y-auto overflow-x-clip">
           {/* Genuine Issue Banners (Only shown when action is actually needed) */}
           {graceSecondsLeft !== null && (
             <div
@@ -864,10 +1020,10 @@ export function WatchRoomPage({
             className={
               isSplitLyricsActive
                 ? 'grid grid-cols-1 lg:grid-cols-12 gap-4 lg:gap-5 items-start'
-                : 'space-y-4 max-w-[1160px] mx-auto'
+                : 'space-y-3.5 max-w-[1160px] mx-auto'
             }
           >
-            {/* LEFT (or FULL) COLUMN: Official Player + Clean Media Bar + URL Loader */}
+            {/* LEFT (or FULL) COLUMN: Official Player + Single Clean Media Bar + Mobile Immediate Lyrics */}
             <div
               className={`${
                 isSplitLyricsActive
@@ -875,13 +1031,16 @@ export function WatchRoomPage({
                     ? 'lg:col-span-7'
                     : 'lg:col-span-7 xl:col-span-7'
                   : 'w-full'
-              } space-y-3.5 min-w-0`}
+              } space-y-3 min-w-0`}
             >
-              {/* Official YouTube Player Stage */}
+              {/* Official YouTube Player Stage with Ambient Mode Lighting */}
               <div className="relative">
                 <YouTubePlayer
                   playerRef={playerRef}
                   hasMedia={hasMedia}
+                  videoId={room.playback.videoId}
+                  isPlaying={room.playback.state === 'playing'}
+                  ambientLighting={preferences.ambientLighting}
                   mediaSource={activeMediaSource}
                   isHost={isHost}
                   initialCaptionLoadPolicy={captions.prefs.enabled ? 1 : 0}
@@ -904,40 +1063,39 @@ export function WatchRoomPage({
                 />
               </div>
 
-              {/* Clean Single-Elevation Media Info, Status, Subtitles & Reactions Strip */}
-              <div className="space-y-3 pt-0.5">
-                <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
-                  <div className="min-w-0 space-y-1">
-                    <h2 className="text-base sm:text-lg font-display font-bold text-[var(--sr-text)] truncate leading-snug">
-                      {room.playback.title || 'No media loaded yet'}
-                    </h2>
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[var(--sr-text-secondary)]">
-                      <span className="truncate max-w-[200px]">
-                        {room.playback.author || 'Official YouTube Player'}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-semibold" style={{ color: statusColor }}>
-                        {playbackStatusLabel.text}
-                      </span>
-                      {hasMedia && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono tabular-nums text-[var(--sr-text)]">
-                            {formatTimestamp(liveTime)}
-                            {totalDuration > 0 ? ` / ${formatTimestamp(totalDuration)}` : ''}
-                          </span>
-                        </>
-                      )}
-                      {!isHost && hasMedia && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="text-[var(--sr-text-muted)]">Host-controlled</span>
-                        </>
-                      )}
-                    </div>
+              {/* Single Authoritative Media Title + Compact Controls (No duplicate titles or duplicate progress bars) */}
+              <div className="space-y-2 pt-0.5">
+                <h2 className="text-base sm:text-lg font-display font-bold text-[var(--sr-text)] leading-snug line-clamp-1">
+                  {room.playback.title || 'No media loaded yet'}
+                </h2>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[var(--sr-text-secondary)] min-w-0">
+                    <span className="truncate max-w-[180px] sm:max-w-[240px]">
+                      {room.playback.author || 'Official YouTube Player'}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-semibold" style={{ color: statusColor }}>
+                      {playbackStatusLabel.text}
+                    </span>
+                    {hasMedia && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums text-[var(--sr-text)]">
+                          {formatTimestamp(liveTime)}
+                          {totalDuration > 0 ? ` / ${formatTimestamp(totalDuration)}` : ''}
+                        </span>
+                      </>
+                    )}
+                    {!isHost && hasMedia && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="text-[var(--sr-text-muted)]">Host-controlled</span>
+                      </>
+                    )}
                   </div>
 
-                  {/* Primary Media Actions: Independent CC Subtitles + Lyrics + Repeat/Resync */}
+                  {/* Primary Media Actions: Subtitles + Ambient + Lyrics (Desktop) + Queue/Repeat/Resync */}
                   <div className="flex items-center gap-1.5 flex-wrap shrink-0">
                     <SubtitlesPopover
                       hasMedia={hasMedia}
@@ -958,6 +1116,38 @@ export function WatchRoomPage({
                       }
                       onRefresh={captions.refreshCaptions}
                     />
+
+                    {hasMedia && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdatePreferences({
+                            ...preferences,
+                            ambientLighting: !preferences.ambientLighting,
+                          })
+                        }
+                        title={
+                          preferences.ambientLighting
+                            ? 'Ambient lighting on (click to turn off)'
+                            : 'Turn on ambient lighting'
+                        }
+                        aria-label="Toggle video ambient lighting"
+                        aria-pressed={preferences.ambientLighting}
+                        className="sr-btn-secondary h-8 px-2.5 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+                        style={
+                          preferences.ambientLighting
+                            ? {
+                                backgroundColor: 'var(--brand-accent-soft)',
+                                borderColor: 'var(--brand-accent)',
+                                color: 'var(--brand-accent)',
+                              }
+                            : undefined
+                        }
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">Ambient</span>
+                      </button>
+                    )}
 
                     {room.settings.lyricsEnabled && (
                       <button
@@ -1052,31 +1242,152 @@ export function WatchRoomPage({
                     )}
                   </div>
                 </div>
-
-                {/* Hairline Synced Progress Bar */}
-                {hasMedia && totalDuration > 0 && (
-                  <div
-                    className="h-1 w-full rounded-full overflow-hidden"
-                    style={{ backgroundColor: 'var(--sr-surface-3)' }}
-                    aria-hidden="true"
-                  >
-                    <div
-                      className="h-full transition-[width] duration-300 ease-linear"
-                      style={{
-                        width: `${progressPct}%`,
-                        backgroundColor: 'var(--brand-accent)',
-                      }}
-                    />
-                  </div>
-                )}
-
-                {/* Subtle Inline Emoji Reactions */}
-                {room.settings.allowReactions && (
-                  <div className="pt-1 flex items-center justify-between gap-3">
-                    <ReactionBar disabled={false} onReact={(emoji) => emitReaction(emoji)} />
-                  </div>
-                )}
               </div>
+
+              {/* MOBILE & TABLET LYRICS / WORKSPACE IMMEDIATELY UNDER VIDEO WHEN MEDIA IS LOADED (< lg) */}
+              {hasMedia && (
+                <div className="lg:hidden sr-panel overflow-hidden flex flex-col h-[360px] sm:h-[430px]">
+                  <div
+                    className="flex items-center border-b sr-divider overflow-x-auto shrink-0"
+                    style={{ backgroundColor: 'var(--sr-surface-2)' }}
+                  >
+                    {(
+                      [
+                        { id: 'lyrics', label: 'Lyrics', icon: Music2, count: 0 },
+                        { id: 'chat', label: 'Chat', icon: MessageSquare, count: room.messages.length },
+                        { id: 'queue', label: 'Queue', icon: ListMusic, count: room.playback.playlist.length },
+                        { id: 'comments', label: 'Moments', icon: Clock, count: room.comments.length },
+                        { id: 'people', label: 'People', icon: Users, count: onlineParticipants.length },
+                      ] as const
+                    ).map((tab) => {
+                      const TabIcon = tab.icon;
+                      const active = mobileTab === tab.id;
+                      return (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          onClick={() => setMobileTab(tab.id)}
+                          className="flex-1 min-w-[74px] h-11 px-2 text-xs font-semibold inline-flex items-center justify-center gap-1.5 border-b-2 transition-colors whitespace-nowrap"
+                          style={{
+                            borderColor: active ? 'var(--brand-accent)' : 'transparent',
+                            color: active ? 'var(--sr-text)' : 'var(--sr-text-secondary)',
+                            backgroundColor: active ? 'var(--sr-surface)' : 'transparent',
+                          }}
+                        >
+                          <TabIcon
+                            className="w-3.5 h-3.5 shrink-0"
+                            style={{ color: active ? 'var(--brand-accent)' : undefined }}
+                          />
+                          <span>{tab.label}</span>
+                          {tab.count > 0 && (
+                            <span className="font-mono text-[10px] text-[var(--sr-text-muted)] tabular-nums">
+                              {tab.count}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex-1 min-h-0 overflow-hidden">
+                    {mobileTab === 'lyrics' && (
+                      <LyricsPanel
+                        lyrics={lyrics}
+                        loading={lyricsLoading}
+                        error={lyricsError}
+                        activeLineIndex={activeLineIndex}
+                        activeWordIndex={activeWordIndex}
+                        offsetMs={preferences.lyricsOffsetMs}
+                        fontSize={preferences.lyricsFontSize}
+                        autoScroll={preferences.lyricsAutoScroll}
+                        videoId={room.playback.videoId}
+                        trackTitle={room.playback.title}
+                        artistName={room.playback.author}
+                        liveTime={liveTime}
+                        duration={totalDuration}
+                        isHost={isHost}
+                        lyricsEnabledInRoom={room.settings.lyricsEnabled}
+                        variant="embedded"
+                        onChangeOffset={(nextOffset) =>
+                          onUpdatePreferences({ ...preferences, lyricsOffsetMs: nextOffset })
+                        }
+                        onChangeFontSize={(lyricsFontSize) =>
+                          onUpdatePreferences({ ...preferences, lyricsFontSize })
+                        }
+                        onToggleAutoScroll={(lyricsAutoScroll) =>
+                          onUpdatePreferences({ ...preferences, lyricsAutoScroll })
+                        }
+                        onManualSearch={(track, artist) => void refetchLyrics(track, artist)}
+                        onSeekToLine={isHost ? hostSeekEveryone : undefined}
+                        onToggleFullscreen={() => setFullscreenLyrics(true)}
+                      />
+                    )}
+                    {mobileTab === 'chat' && (
+                      <ChatPanel
+                        messages={room.messages}
+                        selfParticipantId={selfParticipantId}
+                        hostParticipantId={room.hostParticipantId}
+                        isHost={isHost}
+                        isMuted={Boolean(selfParticipant?.isMuted)}
+                        allowChat={room.settings.allowChat}
+                        onSendMessage={sendChatMessage}
+                        onClearChat={clearChat}
+                      />
+                    )}
+                    {mobileTab === 'queue' && (
+                      <PlaylistQueuePanel
+                        playlist={room.playback.playlist}
+                        playlistIndex={room.playback.playlistIndex}
+                        currentVideoId={room.playback.videoId}
+                        currentPlaylistId={room.playback.playlistId}
+                        isHost={isHost}
+                        mediaSource={activeMediaSource}
+                        onSelectIndex={handlePlayQueueIndex}
+                        onRemoveItem={handleRemoveQueueItem}
+                        onPlayPrev={handlePlayPrev}
+                        onPlayNext={handlePlayNext}
+                        onFocusAddUrl={() => mediaInputRef.current?.focus()}
+                      />
+                    )}
+                    {mobileTab === 'comments' && (
+                      <CommentsPanel
+                        comments={room.comments}
+                        currentMediaId={room.playback.videoId}
+                        liveTime={liveTime}
+                        isHost={isHost}
+                        isMuted={Boolean(selfParticipant?.isMuted)}
+                        allowParticipantRequests={room.settings.allowParticipantRequests}
+                        onAddComment={addVideoComment}
+                        onJumpLocal={jumpLocallyToTimestamp}
+                        onHostSeekEveryone={hostSeekEveryone}
+                        onRequestHostSeek={(ts, note) =>
+                          sendHostRequest({ requestType: 'seek', timestamp: ts, note })
+                        }
+                      />
+                    )}
+                    {mobileTab === 'people' && (
+                      <ParticipantsPanel
+                        participants={room.participants}
+                        selfParticipantId={selfParticipantId}
+                        isHost={isHost}
+                        hostRequests={hostRequests}
+                        onTransferHost={transferHost}
+                        onToggleMute={muteParticipant}
+                        onKick={kickParticipant}
+                        onApproveSeekRequest={handleApproveRequest}
+                        onDismissRequest={dismissHostRequest}
+                      />
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Subtle Inline Emoji Reactions */}
+              {room.settings.allowReactions && (
+                <div className="pt-0.5 flex items-center justify-between gap-3">
+                  <ReactionBar disabled={false} onReact={(emoji) => emitReaction(emoji)} />
+                </div>
+              )}
 
               {/* Streamlined Inline Media URL Loader (Single Flat Surface, Zero Nested Cards) */}
               {(isHost || room.settings.allowParticipantRequests) && (
@@ -1223,141 +1534,143 @@ export function WatchRoomPage({
             )}
           </div>
 
-          {/* MOBILE & TABLET COMPACT TABBED WORKSPACE (< lg) with >=44px Touch Targets */}
-          <div className="lg:hidden sr-panel overflow-hidden flex flex-col h-[500px]">
-            <div
-              className="flex items-center border-b sr-divider overflow-x-auto shrink-0"
-              style={{ backgroundColor: 'var(--sr-surface-2)' }}
-            >
-              {(
-                [
-                  { id: 'lyrics', label: 'Lyrics', icon: Music2, count: 0 },
-                  { id: 'chat', label: 'Chat', icon: MessageSquare, count: room.messages.length },
-                  { id: 'queue', label: 'Queue', icon: ListMusic, count: room.playback.playlist.length },
-                  { id: 'comments', label: 'Moments', icon: Clock, count: room.comments.length },
-                  { id: 'people', label: 'People', icon: Users, count: onlineParticipants.length },
-                ] as const
-              ).map((tab) => {
-                const TabIcon = tab.icon;
-                const active = mobileTab === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setMobileTab(tab.id)}
-                    className="flex-1 min-w-[78px] h-11 px-2.5 text-xs font-semibold inline-flex items-center justify-center gap-1.5 border-b-2 transition-colors whitespace-nowrap"
-                    style={{
-                      borderColor: active ? 'var(--brand-accent)' : 'transparent',
-                      color: active ? 'var(--sr-text)' : 'var(--sr-text-secondary)',
-                      backgroundColor: active ? 'var(--sr-surface)' : 'transparent',
-                    }}
-                  >
-                    <TabIcon
-                      className="w-3.5 h-3.5 shrink-0"
-                      style={{ color: active ? 'var(--brand-accent)' : undefined }}
-                    />
-                    <span>{tab.label}</span>
-                    {tab.count > 0 && (
-                      <span className="font-mono text-[10px] text-[var(--sr-text-muted)] tabular-nums">
-                        {tab.count}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
+          {/* MOBILE & TABLET COMPACT TABBED WORKSPACE WHEN ROOM IS EMPTY (< lg) */}
+          {!hasMedia && (
+            <div className="lg:hidden sr-panel overflow-hidden flex flex-col h-[380px]">
+              <div
+                className="flex items-center border-b sr-divider overflow-x-auto shrink-0"
+                style={{ backgroundColor: 'var(--sr-surface-2)' }}
+              >
+                {(
+                  [
+                    { id: 'lyrics', label: 'Lyrics', icon: Music2, count: 0 },
+                    { id: 'chat', label: 'Chat', icon: MessageSquare, count: room.messages.length },
+                    { id: 'queue', label: 'Queue', icon: ListMusic, count: room.playback.playlist.length },
+                    { id: 'comments', label: 'Moments', icon: Clock, count: room.comments.length },
+                    { id: 'people', label: 'People', icon: Users, count: onlineParticipants.length },
+                  ] as const
+                ).map((tab) => {
+                  const TabIcon = tab.icon;
+                  const active = mobileTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setMobileTab(tab.id)}
+                      className="flex-1 min-w-[74px] h-11 px-2 text-xs font-semibold inline-flex items-center justify-center gap-1.5 border-b-2 transition-colors whitespace-nowrap"
+                      style={{
+                        borderColor: active ? 'var(--brand-accent)' : 'transparent',
+                        color: active ? 'var(--sr-text)' : 'var(--sr-text-secondary)',
+                        backgroundColor: active ? 'var(--sr-surface)' : 'transparent',
+                      }}
+                    >
+                      <TabIcon
+                        className="w-3.5 h-3.5 shrink-0"
+                        style={{ color: active ? 'var(--brand-accent)' : undefined }}
+                      />
+                      <span>{tab.label}</span>
+                      {tab.count > 0 && (
+                        <span className="font-mono text-[10px] text-[var(--sr-text-muted)] tabular-nums">
+                          {tab.count}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
 
-            <div className="flex-1 min-h-0 overflow-hidden">
-              {mobileTab === 'lyrics' && (
-                <LyricsPanel
-                  lyrics={lyrics}
-                  loading={lyricsLoading}
-                  error={lyricsError}
-                  activeLineIndex={activeLineIndex}
-                  activeWordIndex={activeWordIndex}
-                  offsetMs={preferences.lyricsOffsetMs}
-                  fontSize={preferences.lyricsFontSize}
-                  autoScroll={preferences.lyricsAutoScroll}
-                  videoId={room.playback.videoId}
-                  trackTitle={room.playback.title}
-                  artistName={room.playback.author}
-                  liveTime={liveTime}
-                  duration={totalDuration}
-                  isHost={isHost}
-                  lyricsEnabledInRoom={room.settings.lyricsEnabled}
-                  variant="embedded"
-                  onChangeOffset={(nextOffset) =>
-                    onUpdatePreferences({ ...preferences, lyricsOffsetMs: nextOffset })
-                  }
-                  onChangeFontSize={(lyricsFontSize) =>
-                    onUpdatePreferences({ ...preferences, lyricsFontSize })
-                  }
-                  onToggleAutoScroll={(lyricsAutoScroll) =>
-                    onUpdatePreferences({ ...preferences, lyricsAutoScroll })
-                  }
-                  onManualSearch={(track, artist) => void refetchLyrics(track, artist)}
-                  onSeekToLine={isHost ? hostSeekEveryone : undefined}
-                  onToggleFullscreen={() => setFullscreenLyrics(true)}
-                />
-              )}
-              {mobileTab === 'chat' && (
-                <ChatPanel
-                  messages={room.messages}
-                  selfParticipantId={selfParticipantId}
-                  hostParticipantId={room.hostParticipantId}
-                  isHost={isHost}
-                  isMuted={Boolean(selfParticipant?.isMuted)}
-                  allowChat={room.settings.allowChat}
-                  onSendMessage={sendChatMessage}
-                  onClearChat={clearChat}
-                />
-              )}
-              {mobileTab === 'queue' && (
-                <PlaylistQueuePanel
-                  playlist={room.playback.playlist}
-                  playlistIndex={room.playback.playlistIndex}
-                  currentVideoId={room.playback.videoId}
-                  currentPlaylistId={room.playback.playlistId}
-                  isHost={isHost}
-                  mediaSource={activeMediaSource}
-                  onSelectIndex={handlePlayQueueIndex}
-                  onRemoveItem={handleRemoveQueueItem}
-                  onPlayPrev={handlePlayPrev}
-                  onPlayNext={handlePlayNext}
-                  onFocusAddUrl={() => mediaInputRef.current?.focus()}
-                />
-              )}
-              {mobileTab === 'comments' && (
-                <CommentsPanel
-                  comments={room.comments}
-                  currentMediaId={room.playback.videoId}
-                  liveTime={liveTime}
-                  isHost={isHost}
-                  isMuted={Boolean(selfParticipant?.isMuted)}
-                  allowParticipantRequests={room.settings.allowParticipantRequests}
-                  onAddComment={addVideoComment}
-                  onJumpLocal={jumpLocallyToTimestamp}
-                  onHostSeekEveryone={hostSeekEveryone}
-                  onRequestHostSeek={(ts, note) =>
-                    sendHostRequest({ requestType: 'seek', timestamp: ts, note })
-                  }
-                />
-              )}
-              {mobileTab === 'people' && (
-                <ParticipantsPanel
-                  participants={room.participants}
-                  selfParticipantId={selfParticipantId}
-                  isHost={isHost}
-                  hostRequests={hostRequests}
-                  onTransferHost={transferHost}
-                  onToggleMute={muteParticipant}
-                  onKick={kickParticipant}
-                  onApproveSeekRequest={handleApproveRequest}
-                  onDismissRequest={dismissHostRequest}
-                />
-              )}
+              <div className="flex-1 min-h-0 overflow-hidden">
+                {mobileTab === 'lyrics' && (
+                  <LyricsPanel
+                    lyrics={lyrics}
+                    loading={lyricsLoading}
+                    error={lyricsError}
+                    activeLineIndex={activeLineIndex}
+                    activeWordIndex={activeWordIndex}
+                    offsetMs={preferences.lyricsOffsetMs}
+                    fontSize={preferences.lyricsFontSize}
+                    autoScroll={preferences.lyricsAutoScroll}
+                    videoId={room.playback.videoId}
+                    trackTitle={room.playback.title}
+                    artistName={room.playback.author}
+                    liveTime={liveTime}
+                    duration={totalDuration}
+                    isHost={isHost}
+                    lyricsEnabledInRoom={room.settings.lyricsEnabled}
+                    variant="embedded"
+                    onChangeOffset={(nextOffset) =>
+                      onUpdatePreferences({ ...preferences, lyricsOffsetMs: nextOffset })
+                    }
+                    onChangeFontSize={(lyricsFontSize) =>
+                      onUpdatePreferences({ ...preferences, lyricsFontSize })
+                    }
+                    onToggleAutoScroll={(lyricsAutoScroll) =>
+                      onUpdatePreferences({ ...preferences, lyricsAutoScroll })
+                    }
+                    onManualSearch={(track, artist) => void refetchLyrics(track, artist)}
+                    onSeekToLine={isHost ? hostSeekEveryone : undefined}
+                    onToggleFullscreen={() => setFullscreenLyrics(true)}
+                  />
+                )}
+                {mobileTab === 'chat' && (
+                  <ChatPanel
+                    messages={room.messages}
+                    selfParticipantId={selfParticipantId}
+                    hostParticipantId={room.hostParticipantId}
+                    isHost={isHost}
+                    isMuted={Boolean(selfParticipant?.isMuted)}
+                    allowChat={room.settings.allowChat}
+                    onSendMessage={sendChatMessage}
+                    onClearChat={clearChat}
+                  />
+                )}
+                {mobileTab === 'queue' && (
+                  <PlaylistQueuePanel
+                    playlist={room.playback.playlist}
+                    playlistIndex={room.playback.playlistIndex}
+                    currentVideoId={room.playback.videoId}
+                    currentPlaylistId={room.playback.playlistId}
+                    isHost={isHost}
+                    mediaSource={activeMediaSource}
+                    onSelectIndex={handlePlayQueueIndex}
+                    onRemoveItem={handleRemoveQueueItem}
+                    onPlayPrev={handlePlayPrev}
+                    onPlayNext={handlePlayNext}
+                    onFocusAddUrl={() => mediaInputRef.current?.focus()}
+                  />
+                )}
+                {mobileTab === 'comments' && (
+                  <CommentsPanel
+                    comments={room.comments}
+                    currentMediaId={room.playback.videoId}
+                    liveTime={liveTime}
+                    isHost={isHost}
+                    isMuted={Boolean(selfParticipant?.isMuted)}
+                    allowParticipantRequests={room.settings.allowParticipantRequests}
+                    onAddComment={addVideoComment}
+                    onJumpLocal={jumpLocallyToTimestamp}
+                    onHostSeekEveryone={hostSeekEveryone}
+                    onRequestHostSeek={(ts, note) =>
+                      sendHostRequest({ requestType: 'seek', timestamp: ts, note })
+                    }
+                  />
+                )}
+                {mobileTab === 'people' && (
+                  <ParticipantsPanel
+                    participants={room.participants}
+                    selfParticipantId={selfParticipantId}
+                    isHost={isHost}
+                    hostRequests={hostRequests}
+                    onTransferHost={transferHost}
+                    onToggleMute={muteParticipant}
+                    onKick={kickParticipant}
+                    onApproveSeekRequest={handleApproveRequest}
+                    onDismissRequest={dismissHostRequest}
+                  />
+                )}
+              </div>
             </div>
-          </div>
+          )}
         </main>
 
         {/* COLLAPSIBLE UNIFIED RIGHT SIDEBAR (Desktop: Chat / Queue / Moments / People) */}

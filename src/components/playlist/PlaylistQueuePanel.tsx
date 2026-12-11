@@ -128,7 +128,10 @@ export function PlaylistQueuePanel({
             return (
               <li
                 key={item.id}
-                className="px-3.5 py-2.5 flex items-center justify-between gap-2.5 transition-colors hover:bg-[var(--sr-surface-2)]/60"
+                onClick={isHost && !isCurrent ? () => onSelectIndex(idx) : undefined}
+                className={`px-3.5 py-2.5 flex items-center justify-between gap-2.5 transition-colors hover:bg-[var(--sr-surface-2)]/60 ${
+                  isHost && !isCurrent ? 'cursor-pointer' : ''
+                }`}
                 style={{
                   backgroundColor: isCurrent ? 'var(--brand-accent-soft)' : undefined,
                 }}
@@ -188,7 +191,10 @@ export function PlaylistQueuePanel({
                     {!isCurrent && (
                       <button
                         type="button"
-                        onClick={() => onSelectIndex(idx)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSelectIndex(idx);
+                        }}
                         className="sr-btn-ghost h-7 px-2 text-[11px] font-semibold text-[var(--sr-text)] whitespace-nowrap"
                       >
                         Play
@@ -196,7 +202,10 @@ export function PlaylistQueuePanel({
                     )}
                     <button
                       type="button"
-                      onClick={() => onRemoveItem(item.id)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onRemoveItem(item.id);
+                      }}
                       aria-label={`Remove ${item.title} from queue`}
                       className="sr-btn-ghost w-7 h-7 flex items-center justify-center hover:!text-[var(--sr-danger)]"
                     >

@@ -8,6 +8,21 @@ export interface YouTubeOEmbedMeta {
 }
 
 const metaCache = new Map<string, { expiresAt: number; data: YouTubeOEmbedMeta }>();
+const MAX_META_CACHE_SIZE = 500;
+
+export function pruneMetaCache(): void {
+  const now = Date.now();
+  for (const [key, entry] of metaCache.entries()) {
+    if (entry.expiresAt <= now) {
+      metaCache.delete(key);
+    }
+  }
+  while (metaCache.size > MAX_META_CACHE_SIZE) {
+    const oldestKey = metaCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    metaCache.delete(oldestKey);
+  }
+}
 
 /**
  * Fetches public video title and channel name via YouTube's official oEmbed endpoint.
@@ -61,6 +76,9 @@ export async function fetchYouTubeOEmbed(videoId: string): Promise<YouTubeOEmbed
     };
 
     metaCache.set(videoId, { expiresAt: Date.now() + 30 * 60 * 1000, data });
+    if (metaCache.size > MAX_META_CACHE_SIZE) {
+      pruneMetaCache();
+    }
     return data;
   } catch {
     return fallback;

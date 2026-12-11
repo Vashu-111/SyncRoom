@@ -12,6 +12,7 @@ import { normalizeRoomCode } from '../utils/validators.ts';
 interface JoinRoomPageProps {
   initialCode?: string;
   defaultDisplayName: string;
+  getSavedSessionToken?: (roomCode: string) => string | null;
   onBack: () => void;
   onOpenAppearance: () => void;
   onJoined: (joined: JoinRoomResponse) => void;
@@ -20,6 +21,7 @@ interface JoinRoomPageProps {
 export function JoinRoomPage({
   initialCode = '',
   defaultDisplayName,
+  getSavedSessionToken,
   onBack,
   onOpenAppearance,
   onJoined,
@@ -80,9 +82,11 @@ export function JoinRoomPage({
     setJoining(true);
     setJoinError(null);
     try {
+      const previousSessionToken = getSavedSessionToken?.(cleaned) ?? undefined;
       const res = await joinRoom({
         roomCode: cleaned,
         displayName: displayName.trim(),
+        previousSessionToken,
       });
       onJoined(res);
     } catch (err) {

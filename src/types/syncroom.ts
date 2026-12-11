@@ -145,6 +145,7 @@ export interface UserPreferences {
   lyricsAutoScroll: boolean;
   showFloatingReactions: boolean;
   autoSyncDrift: boolean;
+  ambientLighting: boolean;
 }
 
 export type CaptionFontSizePreset = -1 | 0 | 1 | 2;

@@ -1,8 +1,11 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
-import { auth, logOut, signInWithGoogle } from './lib/firebase.ts';
+import { Loader2 } from 'lucide-react';
+import { auth, consumePendingRedirectSignIn, logOut, signInWithGoogle } from './lib/firebase.ts';
 import {
+  closeHostedRoom,
   fetchMyHostedRooms,
+  joinRoom,
   type CreateRoomResponse,
   type HostedRoomSummary,
   type JoinRoomResponse,
@@ -29,7 +32,16 @@ interface ActiveSession {
   initialRoom: RoomSnapshot | null;
 }
 
+interface SavedDeviceSession {
+  sessionToken: string;
+  participantId: string;
+  displayName: string;
+  savedAt: number;
+}
+
 const PREFS_STORAGE_KEY = 'syncroom_ui_prefs_v1';
+const DEVICE_SESSIONS_KEY = 'syncroom_device_sessions_v1';
+const DEVICE_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
 const DEFAULT_PREFS: UserPreferences = {
   displayName: '',
@@ -39,7 +51,71 @@ const DEFAULT_PREFS: UserPreferences = {
   lyricsAutoScroll: true,
   showFloatingReactions: true,
   autoSyncDrift: true,
+  ambientLighting: true,
 };
+
+function readDeviceSessions(): Record<string, SavedDeviceSession> {
+  try {
+    const raw = window.localStorage.getItem(DEVICE_SESSIONS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, SavedDeviceSession>;
+    const now = Date.now();
+    const cleaned: Record<string, SavedDeviceSession> = {};
+    let mutated = false;
+    for (const [code, entry] of Object.entries(parsed)) {
+      if (
+        entry &&
+        typeof entry.sessionToken === 'string' &&
+        typeof entry.participantId === 'string' &&
+        typeof entry.savedAt === 'number' &&
+        now - entry.savedAt < DEVICE_SESSION_TTL_MS
+      ) {
+        cleaned[code] = entry;
+      } else {
+        mutated = true;
+      }
+    }
+    if (mutated) {
+      window.localStorage.setItem(DEVICE_SESSIONS_KEY, JSON.stringify(cleaned));
+    }
+    return cleaned;
+  } catch {
+    return {};
+  }
+}
+
+function getSavedDeviceSession(roomCode: string): SavedDeviceSession | null {
+  const normalized = normalizeRoomCode(roomCode);
+  if (!normalized) return null;
+  const all = readDeviceSessions();
+  return all[normalized] ?? null;
+}
+
+function saveDeviceSession(roomCode: string, entry: Omit<SavedDeviceSession, 'savedAt'>) {
+  const normalized = normalizeRoomCode(roomCode);
+  if (!normalized) return;
+  try {
+    const all = readDeviceSessions();
+    all[normalized] = { ...entry, savedAt: Date.now() };
+    window.localStorage.setItem(DEVICE_SESSIONS_KEY, JSON.stringify(all));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function clearDeviceSession(roomCode: string) {
+  const normalized = normalizeRoomCode(roomCode);
+  if (!normalized) return;
+  try {
+    const all = readDeviceSessions();
+    if (normalized in all) {
+      delete all[normalized];
+      window.localStorage.setItem(DEVICE_SESSIONS_KEY, JSON.stringify(all));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 function loadSavedPreferences(): UserPreferences {
   try {
@@ -62,6 +138,8 @@ function loadSavedPreferences(): UserPreferences {
       showFloatingReactions:
         typeof parsed.showFloatingReactions === 'boolean' ? parsed.showFloatingReactions : true,
       autoSyncDrift: typeof parsed.autoSyncDrift === 'boolean' ? parsed.autoSyncDrift : true,
+      ambientLighting:
+        typeof parsed.ambientLighting === 'boolean' ? parsed.ambientLighting : true,
     };
   } catch {
     return DEFAULT_PREFS;
@@ -83,33 +161,45 @@ export default function App() {
   const [route, setRoute] = useState<RouteState>(() =>
     parseRouteFromPath(window.location.pathname),
   );
-  // Session token stays strictly in React memory (never persisted to localStorage)
   const [session, setSession] = useState<ActiveSession | null>(null);
   const [preferences, setPreferences] = useState<UserPreferences>(loadSavedPreferences);
   const [authUser, setAuthUser] = useState<FirebaseUser | null>(null);
+  const [authReady, setAuthReady] = useState(false);
   const [hostedRooms, setHostedRooms] = useState<HostedRoomSummary[]>([]);
+  const [resumingCode, setResumingCode] = useState<string | null>(null);
   const [showUserSettings, setShowUserSettings] = useState(false);
   const [showAppearance, setShowAppearance] = useState(false);
   const [exitNotice, setExitNotice] = useState<string | null>(null);
 
+  const attemptedResumeRef = useRef<Set<string>>(new Set());
+
   const navigate = useCallback((nextPath: string, nextRoute: RouteState) => {
     if (window.location.pathname !== nextPath) {
       window.history.pushState(null, '', nextPath);
+    }
+    if (nextRoute.view !== 'room') {
+      attemptedResumeRef.current.clear();
     }
     setRoute(nextRoute);
   }, []);
 
   useEffect(() => {
     const onPopState = () => {
-      setRoute(parseRouteFromPath(window.location.pathname));
+      const next = parseRouteFromPath(window.location.pathname);
+      if (next.view !== 'room') {
+        attemptedResumeRef.current.clear();
+      }
+      setRoute(next);
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
   useEffect(() => {
+    void consumePendingRedirectSignIn();
     const unsubscribe = onAuthStateChanged(auth, (user) => {
       setAuthUser(user);
+      setAuthReady(true);
       if (user) {
         if (user.displayName && !preferences.displayName) {
           setPreferences((prev) => ({
@@ -139,13 +229,19 @@ export default function App() {
   const handleEnterCreatedRoom = useCallback(
     (created: CreateRoomResponse) => {
       setExitNotice(null);
+      const host = created.room.participants.find((p) => p.id === created.participantId);
+      const hostName = host?.displayName || preferences.displayName || authUser?.displayName || 'Host';
+      saveDeviceSession(created.room.roomCode, {
+        sessionToken: created.sessionToken,
+        participantId: created.participantId,
+        displayName: hostName,
+      });
       setSession({
         roomCode: created.room.roomCode,
         sessionToken: created.sessionToken,
         participantId: created.participantId,
         initialRoom: created.room,
       });
-      const host = created.room.participants.find((p) => p.id === created.participantId);
       if (host?.displayName) {
         handleSavePreferences({ ...preferences, displayName: host.displayName });
       }
@@ -154,12 +250,17 @@ export default function App() {
         code: created.room.roomCode,
       });
     },
-    [handleSavePreferences, navigate, preferences],
+    [authUser?.displayName, handleSavePreferences, navigate, preferences],
   );
 
   const handleJoinedRoom = useCallback(
     (joined: JoinRoomResponse) => {
       setExitNotice(null);
+      saveDeviceSession(joined.room.roomCode, {
+        sessionToken: joined.sessionToken,
+        participantId: joined.participantId,
+        displayName: joined.displayName,
+      });
       setSession({
         roomCode: joined.room.roomCode,
         sessionToken: joined.sessionToken,
@@ -177,9 +278,90 @@ export default function App() {
     [handleSavePreferences, navigate, preferences],
   );
 
+  // Seamless same-device & signed-in host reclaim when opening /room/:code directly
+  useEffect(() => {
+    if (route.view !== 'room' || !authReady) return;
+    if (session && session.roomCode === route.code) {
+      setResumingCode(null);
+      return;
+    }
+
+    const code = route.code;
+    const saved = getSavedDeviceSession(code);
+    const isSignedInHostedRoom = Boolean(
+      authUser && hostedRooms.some((r) => r.roomCode === code),
+    );
+
+    if (!saved && !isSignedInHostedRoom) {
+      setResumingCode(null);
+      return;
+    }
+
+    const attemptKey = `${code}::${authUser?.uid ?? 'anon'}::${saved?.sessionToken ?? 'hosted'}`;
+    if (attemptedResumeRef.current.has(attemptKey)) return;
+    attemptedResumeRef.current.add(attemptKey);
+
+    let cancelled = false;
+    setResumingCode(code);
+
+    const displayName =
+      saved?.displayName ||
+      preferences.displayName ||
+      authUser?.displayName ||
+      'Host';
+
+    void joinRoom({
+      roomCode: code,
+      displayName: displayName.slice(0, 28),
+      previousSessionToken: saved?.sessionToken ?? undefined,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        saveDeviceSession(res.room.roomCode, {
+          sessionToken: res.sessionToken,
+          participantId: res.participantId,
+          displayName: res.displayName,
+        });
+        setSession({
+          roomCode: res.room.roomCode,
+          sessionToken: res.sessionToken,
+          participantId: res.participantId,
+          initialRoom: res.room,
+        });
+      })
+      .catch(() => {
+        if (cancelled) return;
+        // Room likely expired or was closed; drop stale local token so JoinRoomPage shows fresh info
+        clearDeviceSession(code);
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setResumingCode((prev) => (prev === code ? null : prev));
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [route, authReady, authUser, hostedRooms, preferences.displayName, session]);
+
   const handleLeaveRoom = useCallback(
     (reason?: string) => {
+      const leavingCode = session?.roomCode;
       setSession(null);
+      if (reason && leavingCode) {
+        // Only clear saved device token when the room was ended, expired, or the user was kicked
+        const lower = reason.toLowerCase();
+        if (
+          lower.includes('ended') ||
+          lower.includes('closed') ||
+          lower.includes('expired') ||
+          lower.includes('removed') ||
+          lower.includes('kicked')
+        ) {
+          clearDeviceSession(leavingCode);
+        }
+      }
       if (reason) {
         setExitNotice(reason);
       }
@@ -190,8 +372,24 @@ export default function App() {
           .catch(() => {});
       }
     },
-    [navigate],
+    [navigate, session?.roomCode],
   );
+
+  const handleCloseHostedRoom = useCallback(
+    async (roomCode: string) => {
+      await closeHostedRoom(roomCode);
+      clearDeviceSession(roomCode);
+      setHostedRooms((prev) => prev.filter((r) => r.roomCode !== roomCode));
+      if (session?.roomCode === roomCode) {
+        setSession(null);
+      }
+    },
+    [session?.roomCode],
+  );
+
+  const getSavedSessionToken = useCallback((roomCode: string): string | null => {
+    return getSavedDeviceSession(roomCode)?.sessionToken ?? null;
+  }, []);
 
   const handleGoogleSignIn = async () => {
     await signInWithGoogle();
@@ -205,10 +403,22 @@ export default function App() {
   const renderPage = () => {
     if (route.view === 'room') {
       if (!session || session.roomCode !== route.code) {
+        if (resumingCode === route.code) {
+          return (
+            <div className="sr-page min-h-screen flex items-center justify-center px-4">
+              <div className="sr-card px-6 py-5 flex items-center gap-3 text-sm text-[var(--sr-text)]">
+                <Loader2 className="w-4 h-4 animate-spin text-[var(--brand-accent)]" />
+                <span>Reconnecting to room {route.code}...</span>
+              </div>
+            </div>
+          );
+        }
+
         return (
           <JoinRoomPage
             initialCode={route.code}
             defaultDisplayName={preferences.displayName || authUser?.displayName || ''}
+            getSavedSessionToken={getSavedSessionToken}
             onBack={() => navigate('/', { view: 'landing' })}
             onOpenAppearance={() => setShowAppearance(true)}
             onJoined={handleJoinedRoom}
@@ -248,6 +458,7 @@ export default function App() {
         <JoinRoomPage
           initialCode={route.code}
           defaultDisplayName={preferences.displayName || authUser?.displayName || ''}
+          getSavedSessionToken={getSavedSessionToken}
           onBack={() => navigate('/', { view: 'landing' })}
           onOpenAppearance={() => setShowAppearance(true)}
           onJoined={handleJoinedRoom}
@@ -284,6 +495,7 @@ export default function App() {
               ? navigate(`/room/${code}`, { view: 'room', code })
               : navigate('/join', { view: 'join' })
           }
+          onCloseHostedRoom={authUser ? handleCloseHostedRoom : undefined}
           onOpenAppearance={() => setShowAppearance(true)}
           onOpenUserSettings={() => setShowUserSettings(true)}
         />

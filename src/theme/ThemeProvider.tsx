@@ -83,6 +83,15 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       root.removeAttribute('data-reduced-motion');
     }
 
+    // Keep mobile browser status bar / standalone PWA bar synced with active theme background
+    window.requestAnimationFrame(() => {
+      const bg = window.getComputedStyle(root).getPropertyValue('--sr-bg').trim();
+      const meta = document.querySelector('meta[name="theme-color"]');
+      if (meta && bg) {
+        meta.setAttribute('content', bg);
+      }
+    });
+
     try {
       window.localStorage.setItem(APPEARANCE_STORAGE_KEY, JSON.stringify(appearance));
     } catch {

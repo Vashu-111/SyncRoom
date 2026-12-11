@@ -248,7 +248,9 @@ export function useRoomConnection({
               'info',
               data.reason === 'timeout'
                 ? `${newHostName} became host after the previous host disconnected.`
-                : `${newHostName} is now the room host.`,
+                : data.reason === 'reclaimed'
+                  ? `${newHostName} reclaimed host controls.`
+                  : `${newHostName} is now the room host.`,
             );
             break;
           }
@@ -340,6 +342,24 @@ export function useRoomConnection({
   const selfParticipant =
     room?.participants.find((p) => p.id === selfParticipantId) ?? null;
   const isHost = Boolean(selfParticipant?.isHost);
+
+  const optimisticUpdatePlayback = useCallback(
+    (patch: Partial<PlaybackState>) => {
+      setRoom((prev) =>
+        prev
+          ? {
+              ...prev,
+              playback: {
+                ...prev.playback,
+                ...patch,
+                serverTimestamp: Date.now(),
+              },
+            }
+          : prev,
+      );
+    },
+    [],
+  );
 
   const publishPlaybackUpdate = useCallback(
     (patch: {
@@ -453,6 +473,7 @@ export function useRoomConnection({
     hostRequests,
     toast,
     showToast,
+    optimisticUpdatePlayback,
     publishPlaybackUpdate,
     sendChatMessage,
     clearChat,

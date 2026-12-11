@@ -14,6 +14,21 @@ interface LrcLibRecord {
 
 const lyricsCache = new Map<string, { expiresAt: number; payload: LyricsPayload }>();
 const CACHE_TTL_MS = 10 * 60 * 1000;
+const MAX_LYRICS_CACHE_SIZE = 300;
+
+export function pruneLyricsCache(): void {
+  const now = Date.now();
+  for (const [key, entry] of lyricsCache.entries()) {
+    if (entry.expiresAt <= now) {
+      lyricsCache.delete(key);
+    }
+  }
+  while (lyricsCache.size > MAX_LYRICS_CACHE_SIZE) {
+    const oldestKey = lyricsCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    lyricsCache.delete(oldestKey);
+  }
+}
 
 /**
  * Clean YouTube Music / YouTube video titles into cleaner track/artist search queries.

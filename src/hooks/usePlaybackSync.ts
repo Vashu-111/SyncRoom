@@ -52,11 +52,13 @@ export function usePlaybackSync({
   const syncedNativePlaylistIdRef = useRef<string>('');
   const lastAppliedRevisionRef = useRef<number>(-1);
   const lastSeekAtRef = useRef<number>(0);
+  const lastEndedKeyRef = useRef<string>('');
   const suppressHostEventsUntilRef = useRef<number>(0);
   const lastHostKnownTimeRef = useRef<number>(0);
   const lastHostPollAtRef = useRef<number>(Date.now());
   const rateNudgedRef = useRef<boolean>(false);
   const autoplayCheckTimerRef = useRef<number | null>(null);
+  const playlistProbeTimerRef = useRef<number | null>(null);
 
   const playbackRef = useRef(playback);
   playbackRef.current = playback;
@@ -70,6 +72,48 @@ export function usePlaybackSync({
   onMediaAdvanceRef.current = onMediaAdvance;
   const onNativePlaylistLoadedRef = useRef(onNativePlaylistLoaded);
   onNativePlaylistLoadedRef.current = onNativePlaylistLoaded;
+
+  const stopPlaylistProbe = useCallback(() => {
+    if (playlistProbeTimerRef.current !== null) {
+      window.clearInterval(playlistProbeTimerRef.current);
+      playlistProbeTimerRef.current = null;
+    }
+  }, []);
+
+  const tryExtractNativePlaylist = useCallback(
+    (playlistId: string): boolean => {
+      const player = playerRef.current;
+      if (!player || !isHostRef.current) return false;
+      if (syncedNativePlaylistIdRef.current === playlistId) return true;
+      try {
+        const ids = player.getPlaylist?.();
+        if (Array.isArray(ids) && ids.length > 0) {
+          const validIds = ids.filter((id) => typeof id === 'string' && /^[A-Za-z0-9_-]{11}$/.test(id));
+          if (validIds.length > 0) {
+            syncedNativePlaylistIdRef.current = playlistId;
+            stopPlaylistProbe();
+            const rawIdx = player.getPlaylistIndex?.();
+            const safeIdx = typeof rawIdx === 'number' && rawIdx >= 0 ? rawIdx : 0;
+            onNativePlaylistLoadedRef.current?.(playlistId, validIds, safeIdx);
+            return true;
+          }
+        }
+      } catch {
+        // ignore until player finishes loading playlist metadata
+      }
+      return false;
+    },
+    [playerRef, stopPlaylistProbe],
+  );
+
+  useEffect(() => {
+    return () => {
+      stopPlaylistProbe();
+      if (autoplayCheckTimerRef.current !== null) {
+        window.clearTimeout(autoplayCheckTimerRef.current);
+      }
+    };
+  }, [stopPlaylistProbe]);
 
   const getSafeCurrentTime = useCallback((): number => {
     const player = playerRef.current;
@@ -86,12 +130,21 @@ export function usePlaybackSync({
     (auth: PlaybackState, forceSeek = false) => {
       const player = playerRef.current;
       if (!player || !isPlayerReady) return;
-      if (!auth.videoId && !auth.playlistId) return;
+      if (!auth.videoId && !auth.playlistId) {
+        lastLoadedKeyRef.current = '';
+        stopPlaylistProbe();
+        try {
+          player.stopVideo();
+        } catch {
+          // ignore
+        }
+        return;
+      }
 
-      // Key native playlists strictly by playlistId so per-track videoId/title updates never destroy the loaded playlist
+      // Key single/queue tracks strictly by videoId (NOT playlistIndex) so deleting other items in the queue never interrupts playback
       const mediaKey = auth.playlistId
         ? `playlist::${auth.playlistId}`
-        : `video::${auth.videoId ?? ''}::${auth.playlistIndex}`;
+        : `video::${auth.videoId ?? ''}`;
 
       const expected = computeExpectedPosition(
         auth.position,
@@ -106,11 +159,16 @@ export function usePlaybackSync({
       if (lastLoadedKeyRef.current !== mediaKey) {
         lastLoadedKeyRef.current = mediaKey;
         lastLoadedPlaylistIndexRef.current = auth.playlistId ? auth.playlistIndex : -1;
+        lastEndedKeyRef.current = '';
         if (!auth.playlistId) {
           syncedNativePlaylistIdRef.current = '';
+          stopPlaylistProbe();
         }
         suppressHostEventsUntilRef.current = Date.now() + 1800;
         lastSeekAtRef.current = Date.now();
+        lastHostKnownTimeRef.current = expected;
+        lastHostPollAtRef.current = Date.now();
+        setLiveTime(expected);
         setLocalPreviewMode(false);
         setNeedsManualPlay(false);
 
@@ -131,6 +189,23 @@ export function usePlaybackSync({
                 startSeconds: expected,
               });
             }
+
+            // Host actively probes player.getPlaylist() so tracks immediately import into SyncRoom's deterministic Queue
+            if (isHostRef.current) {
+              stopPlaylistProbe();
+              let attempts = 0;
+              const targetPlaylistId = auth.playlistId;
+              playlistProbeTimerRef.current = window.setInterval(() => {
+                attempts++;
+                if (
+                  playbackRef.current?.playlistId !== targetPlaylistId ||
+                  tryExtractNativePlaylist(targetPlaylistId) ||
+                  attempts >= 16
+                ) {
+                  stopPlaylistProbe();
+                }
+              }, 300);
+            }
           } else if (auth.videoId) {
             if (auth.state === 'playing') {
               player.loadVideoById({ videoId: auth.videoId, startSeconds: expected });
@@ -144,7 +219,7 @@ export function usePlaybackSync({
         return;
       }
 
-      // If an active native YouTube / YouTube Music playlist moved to a different track index, jump directly to it
+      // If an active unextracted native playlist moved to a different track index, jump directly to it
       if (auth.playlistId && auth.playlistIndex !== lastLoadedPlaylistIndexRef.current) {
         lastLoadedPlaylistIndexRef.current = auth.playlistIndex;
         try {
@@ -226,13 +301,19 @@ export function usePlaybackSync({
         }
       }
     },
-    [playerRef, isPlayerReady],
+    [playerRef, isPlayerReady, stopPlaylistProbe, tryExtractNativePlaylist],
   );
 
-  // React to authoritative playback state changes from server
+  // React to authoritative playback state changes AND instant optimistic track switches
   useEffect(() => {
     if (!playback || !isPlayerReady) return;
-    if (playback.revision === lastAppliedRevisionRef.current) return;
+    const expectedKey = playback.playlistId
+      ? `playlist::${playback.playlistId}`
+      : playback.videoId
+        ? `video::${playback.videoId}`
+        : '';
+    const mediaChanged = expectedKey !== lastLoadedKeyRef.current;
+    if (!mediaChanged && playback.revision === lastAppliedRevisionRef.current) return;
     lastAppliedRevisionRef.current = playback.revision;
     applyAuthoritativeState(playback, false);
   }, [playback, isPlayerReady, applyAuthoritativeState]);
@@ -262,57 +343,112 @@ export function usePlaybackSync({
       // HOST: propagate real native player actions to authoritative server state
       if (isHostRef.current) {
         const videoData = player.getVideoData?.();
-        const activeVideoId = videoData?.video_id || auth.videoId;
-        const activeTitle = videoData?.title || auth.title;
-        const activeAuthor = videoData?.author || auth.author;
 
-        let ytPlaylistIdx: number | undefined;
+        // While extracting a YouTube / YouTube Music playlist, hand off the track list immediately
         if (auth.playlistId) {
+          if (stateCode === YT_STATE.PLAYING || stateCode === YT_STATE.CUED) {
+            if (tryExtractNativePlaylist(auth.playlistId)) {
+              return;
+            }
+          }
+          // Fallback only if YouTube refused to expose getPlaylist() (e.g. restricted dynamic mix)
+          let ytPlaylistIdx: number | undefined;
           try {
             const idx = player.getPlaylistIndex?.();
             if (typeof idx === 'number' && idx >= 0) {
               ytPlaylistIdx = idx;
               lastLoadedPlaylistIndexRef.current = idx;
             }
-            if (
-              syncedNativePlaylistIdRef.current !== auth.playlistId &&
-              (stateCode === YT_STATE.PLAYING || stateCode === YT_STATE.CUED)
-            ) {
-              const ids = player.getPlaylist?.();
-              if (Array.isArray(ids) && ids.length > 0) {
-                syncedNativePlaylistIdRef.current = auth.playlistId;
-                onNativePlaylistLoadedRef.current?.(auth.playlistId, ids, idx >= 0 ? idx : 0);
-              }
-            }
           } catch {
             // ignore
           }
+          const activeVideoId = videoData?.video_id || auth.videoId;
+          const activeTitle = videoData?.title || auth.title;
+          const activeAuthor = videoData?.author || auth.author;
+          const isTrackChange =
+            Boolean(activeVideoId) &&
+            (activeVideoId !== auth.videoId ||
+              (typeof ytPlaylistIdx === 'number' && ytPlaylistIdx !== auth.playlistIndex));
+          if (Date.now() < suppressHostEventsUntilRef.current && !isTrackChange) {
+            lastHostKnownTimeRef.current = currentPos;
+            lastHostPollAtRef.current = Date.now();
+            return;
+          }
+          if (stateCode === YT_STATE.PLAYING) {
+            lastHostKnownTimeRef.current = currentPos;
+            lastHostPollAtRef.current = Date.now();
+            publishPlaybackUpdate({
+              videoId: activeVideoId,
+              title: activeTitle,
+              author: activeAuthor,
+              duration: dur ?? auth.duration,
+              state: 'playing',
+              position: currentPos,
+              playbackRate: player.getPlaybackRate?.() || 1,
+              ...(typeof ytPlaylistIdx === 'number' ? { playlistIndex: ytPlaylistIdx } : {}),
+            });
+          } else if (stateCode === YT_STATE.PAUSED) {
+            lastHostKnownTimeRef.current = currentPos;
+            lastHostPollAtRef.current = Date.now();
+            publishPlaybackUpdate({
+              state: 'paused',
+              position: currentPos,
+              duration: dur ?? auth.duration,
+            });
+          } else if (stateCode === YT_STATE.ENDED) {
+            publishPlaybackUpdate({
+              state: 'ended',
+              position: dur ?? currentPos,
+            });
+            onMediaAdvanceRef.current?.();
+          }
+          return;
         }
 
-        const isTrackMetadataChange =
-          Boolean(auth.playlistId) &&
-          Boolean(activeVideoId) &&
-          (activeVideoId !== auth.videoId ||
-            (typeof ytPlaylistIdx === 'number' && ytPlaylistIdx !== auth.playlistIndex));
+        // Queue / Single-track mode (playlistId === null):
+        // Strictly reject stale videoData from an outgoing track during loadVideoById transitions
+        const playerVid = videoData?.video_id;
+        if (playerVid && auth.videoId && playerVid !== auth.videoId) {
+          return;
+        }
 
-        if (Date.now() < suppressHostEventsUntilRef.current && !isTrackMetadataChange) {
+        if (stateCode === YT_STATE.ENDED) {
+          const endKey = `${auth.videoId ?? ''}::${auth.playlistIndex}`;
+          if (lastEndedKeyRef.current === endKey) {
+            return;
+          }
+          lastEndedKeyRef.current = endKey;
+          publishPlaybackUpdate({
+            state: 'ended',
+            position: dur ?? currentPos,
+          });
+          onMediaAdvanceRef.current?.();
+          return;
+        }
+
+        if (Date.now() < suppressHostEventsUntilRef.current) {
           lastHostKnownTimeRef.current = currentPos;
           lastHostPollAtRef.current = Date.now();
           return;
         }
 
+        // Only update title/author when player confirms the exact matching videoId
+        const confirmedMeta = Boolean(playerVid && playerVid === auth.videoId);
+        const activeTitle = confirmedMeta && videoData?.title ? videoData.title : auth.title;
+        const activeAuthor = confirmedMeta && videoData?.author ? videoData.author : auth.author;
+
         if (stateCode === YT_STATE.PLAYING) {
+          lastEndedKeyRef.current = '';
           lastHostKnownTimeRef.current = currentPos;
           lastHostPollAtRef.current = Date.now();
           publishPlaybackUpdate({
-            videoId: activeVideoId,
+            videoId: auth.videoId,
             title: activeTitle,
             author: activeAuthor,
             duration: dur ?? auth.duration,
             state: 'playing',
             position: currentPos,
             playbackRate: player.getPlaybackRate?.() || 1,
-            ...(typeof ytPlaylistIdx === 'number' ? { playlistIndex: ytPlaylistIdx } : {}),
           });
         } else if (stateCode === YT_STATE.PAUSED) {
           lastHostKnownTimeRef.current = currentPos;
@@ -322,12 +458,6 @@ export function usePlaybackSync({
             position: currentPos,
             duration: dur ?? auth.duration,
           });
-        } else if (stateCode === YT_STATE.ENDED) {
-          publishPlaybackUpdate({
-            state: 'ended',
-            position: dur ?? currentPos,
-          });
-          onMediaAdvanceRef.current?.();
         }
         return;
       }
@@ -342,7 +472,7 @@ export function usePlaybackSync({
         applyAuthoritativeState(auth, true);
       }
     },
-    [playerRef, getSafeCurrentTime, publishPlaybackUpdate, applyAuthoritativeState],
+    [playerRef, getSafeCurrentTime, publishPlaybackUpdate, applyAuthoritativeState, tryExtractNativePlaylist],
   );
 
   const handlePlaybackRateChange = useCallback(

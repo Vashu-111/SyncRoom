@@ -9,7 +9,9 @@ import {
   cleanupExpiredRooms,
   clearRoomChatInDb,
   closeRoomInDb,
+  closeUserHostedRoomInDb,
   createRoomInDb,
+  deleteRoomIfEmptyInDb,
   getActiveRoomByCode,
   getCommentsForMediaInDb,
   getOrCreateUser,
@@ -27,7 +29,7 @@ import {
   updateRoomSettingsInDb,
   verifyParticipantSession,
 } from './src/db/queries.ts';
-import { lookupLyricsFromLrcLib } from './src/server/lyrics.ts';
+import { lookupLyricsFromLrcLib, pruneLyricsCache } from './src/server/lyrics.ts';
 import {
   chatLimiter,
   commentLimiter,
@@ -36,7 +38,7 @@ import {
   roomCreateLimiter,
   roomLookupLimiter,
 } from './src/server/rateLimit.ts';
-import { fetchYouTubeOEmbed } from './src/server/youtubeMeta.ts';
+import { fetchYouTubeOEmbed, pruneMetaCache } from './src/server/youtubeMeta.ts';
 import {
   ALLOWED_REACTION_EMOJIS,
   validateDisplayName,
@@ -49,6 +51,7 @@ import type { MediaSource, PlaybackStatus, PlaylistItem, RoomSettings } from './
 
 const PORT = Number(process.env['PORT'] || 3000);
 const HOST_GRACE_PERIOD_MS = 45_000;
+const EMPTY_ROOM_CLEANUP_MS = 10 * 60 * 1000; // Auto-delete empty rooms after 10 minutes of zero connected users
 
 interface ConnectedClient {
   ws: WebSocket;
@@ -63,7 +66,29 @@ interface ConnectedClient {
 
 const roomSockets = new Map<string, Set<ConnectedClient>>();
 const hostGraceTimers = new Map<string, { timer: NodeJS.Timeout; endsAt: number }>();
+const emptyRoomTimers = new Map<string, NodeJS.Timeout>();
 const roomSettingsCache = new Map<string, RoomSettings>();
+
+function cancelEmptyRoomTimer(roomCode: string) {
+  const timer = emptyRoomTimers.get(roomCode);
+  if (timer) {
+    clearTimeout(timer);
+    emptyRoomTimers.delete(roomCode);
+  }
+}
+
+function scheduleEmptyRoomCleanup(roomCode: string, roomId: string) {
+  cancelEmptyRoomTimer(roomCode);
+  const timer = setTimeout(async () => {
+    emptyRoomTimers.delete(roomCode);
+    const activeClients = roomSockets.get(roomCode);
+    if (activeClients && activeClients.size > 0) return;
+    roomSettingsCache.delete(roomId);
+    cancelHostGraceTimer(roomCode);
+    await deleteRoomIfEmptyInDb(roomId);
+  }, EMPTY_ROOM_CLEANUP_MS);
+  emptyRoomTimers.set(roomCode, timer);
+}
 
 function getClientIp(req: Request): string {
   const fwd = req.headers['x-forwarded-for'];
@@ -168,10 +193,12 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '64kb' }));
 
-  // Periodic expired-room cleanup (never runs eagerly on startup to obey lazy Cloud SQL pool rule)
+  // Periodic expired/idle room & memory cache cleanup (never runs eagerly on startup to obey lazy Cloud SQL pool rule)
   setInterval(() => {
+    pruneLyricsCache();
+    pruneMetaCache();
     void cleanupExpiredRooms();
-  }, 15 * 60 * 1000);
+  }, 5 * 60 * 1000);
 
   // --- REST API ROUTES ---
 
@@ -195,6 +222,46 @@ async function startServer() {
     } catch (error) {
       console.error('GET /api/me/rooms failed:', error);
       res.status(500).json({ error: 'Could not load your active rooms.' });
+    }
+  });
+
+  // Protected user endpoint: allow signed-in host to close & delete an old hosted room from landing page
+  app.delete('/api/rooms/:code', requireAuth, async (req: AuthRequest, res: Response) => {
+    try {
+      const codeCheck = validateRoomCode(String(req.params['code'] || ''));
+      if (!codeCheck.valid) {
+        res.status(400).json({ error: codeCheck.error });
+        return;
+      }
+
+      const result = await closeUserHostedRoomInDb(codeCheck.normalized, req.user!.uid);
+      if (!result.closed) {
+        res.status(404).json({ error: 'Active hosted room not found or not owned by your account.' });
+        return;
+      }
+
+      cancelEmptyRoomTimer(codeCheck.normalized);
+      cancelHostGraceTimer(codeCheck.normalized);
+      if (result.roomId) {
+        roomSettingsCache.delete(result.roomId);
+      }
+
+      broadcastToRoom(codeCheck.normalized, {
+        type: 'room:closed',
+        reason: 'The host ended this SyncRoom session.',
+      });
+      const clients = roomSockets.get(codeCheck.normalized);
+      if (clients) {
+        for (const c of clients) {
+          c.ws.close(4004, 'Room closed');
+        }
+        roomSockets.delete(codeCheck.normalized);
+      }
+
+      res.json({ closed: true });
+    } catch (error) {
+      console.error('DELETE /api/rooms/:code failed:', error);
+      res.status(500).json({ error: 'Could not close room right now.' });
     }
   });
 
@@ -320,7 +387,7 @@ async function startServer() {
         return;
       }
 
-      const body = req.body as { displayName?: unknown };
+      const body = req.body as { displayName?: unknown; previousSessionToken?: unknown };
       const nameCheck = validateDisplayName(
         typeof body.displayName === 'string' ? body.displayName : '',
       );
@@ -339,10 +406,16 @@ async function startServer() {
         firebaseUserId = dbUser.id;
       }
 
+      const previousSessionToken =
+        typeof body.previousSessionToken === 'string' && body.previousSessionToken.trim()
+          ? body.previousSessionToken.trim()
+          : null;
+
       const result = await joinRoomInDb({
         roomCode: codeCheck.normalized,
         displayName: nameCheck.sanitized,
         firebaseUserId,
+        previousSessionToken,
       });
 
       if ('error' in result || !result.room) {
@@ -352,11 +425,31 @@ async function startServer() {
         return;
       }
 
-      // Notify connected peers that a new participant joined
-      broadcastToRoom(codeCheck.normalized, {
-        type: 'participants:updated',
-        participants: result.room.participants,
-      });
+      cancelEmptyRoomTimer(codeCheck.normalized);
+
+      // If original room creator reclaimed host rights, sync live sockets immediately
+      if (result.hostRestored) {
+        cancelHostGraceTimer(codeCheck.normalized);
+        const clients = roomSockets.get(codeCheck.normalized);
+        if (clients) {
+          for (const c of clients) {
+            c.isHost = c.participantId === result.participantId;
+          }
+        }
+        broadcastToRoom(codeCheck.normalized, {
+          type: 'room:host_changed',
+          newHostParticipantId: result.participantId,
+          newHostName: result.displayName,
+          reason: 'reclaimed',
+          participants: result.room.participants,
+        });
+      } else {
+        // Notify connected peers that a participant joined or reconnected
+        broadcastToRoom(codeCheck.normalized, {
+          type: 'participants:updated',
+          participants: result.room.participants,
+        });
+      }
 
       res.status(200).json(result);
     } catch (error) {
@@ -539,6 +632,7 @@ async function startServer() {
             }
           }
           set.add(clientCtx);
+          cancelEmptyRoomTimer(clientCtx.roomCode);
 
           if (clientCtx.isHost) {
             cancelHostGraceTimer(clientCtx.roomCode);
@@ -996,6 +1090,7 @@ async function startServer() {
               sendJson(ws, { type: 'error', message: 'Only the host can close the room.' });
               return;
             }
+            cancelEmptyRoomTimer(clientCtx.roomCode);
             cancelHostGraceTimer(clientCtx.roomCode);
             roomSettingsCache.delete(clientCtx.roomId);
             await closeRoomInDb(clientCtx.roomId);
@@ -1026,15 +1121,24 @@ async function startServer() {
       if (!clientCtx) return;
       const { roomCode, roomId, participantId, isHost } = clientCtx;
       const set = roomSockets.get(roomCode);
+      let remainingSockets = 0;
       if (set) {
         set.delete(clientCtx);
+        remainingSockets = set.size;
         if (set.size === 0) {
           roomSockets.delete(roomCode);
+          roomSettingsCache.delete(roomId);
+          cancelHostGraceTimer(roomCode);
         }
       }
 
       await setParticipantOnlineStatus(participantId, false);
       try {
+        if (remainingSockets === 0) {
+          // Schedule automatic DB cleanup if nobody reconnects within 10 minutes
+          scheduleEmptyRoomCleanup(roomCode, roomId);
+          return;
+        }
         const participants = await getRoomParticipantsInDb(roomId);
         broadcastToRoom(roomCode, { type: 'participants:updated', participants });
 

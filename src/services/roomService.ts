@@ -12,6 +12,15 @@ export interface JoinRoomResponse {
   participantId: string;
   displayName: string;
   sessionToken: string;
+  hostRestored?: boolean;
+}
+
+export interface RoomSessionStateResponse {
+  room: RoomSnapshot;
+  participantId: string;
+  displayName: string;
+  isHost: boolean;
+  serverTime: number;
 }
 
 export interface RoomPreviewInfo {
@@ -78,6 +87,7 @@ export async function fetchRoomInfo(roomCode: string): Promise<RoomPreviewInfo> 
 export async function joinRoom(params: {
   roomCode: string;
   displayName: string;
+  previousSessionToken?: string | null;
 }): Promise<JoinRoomResponse> {
   const token = await getOptionalFirebaseToken();
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -86,15 +96,37 @@ export async function joinRoom(params: {
   const res = await fetch(`/api/rooms/${encodeURIComponent(params.roomCode)}/join`, {
     method: 'POST',
     headers,
-    body: JSON.stringify({ displayName: params.displayName }),
+    body: JSON.stringify({
+      displayName: params.displayName,
+      ...(params.previousSessionToken ? { previousSessionToken: params.previousSessionToken } : {}),
+    }),
   });
   return parseJsonOrThrow<JoinRoomResponse>(res);
+}
+
+export async function fetchRoomSessionState(
+  roomCode: string,
+  sessionToken: string,
+): Promise<RoomSessionStateResponse> {
+  const res = await fetch(`/api/rooms/${encodeURIComponent(roomCode)}/state`, {
+    headers: {
+      'x-session-token': sessionToken,
+    },
+  });
+  return parseJsonOrThrow<RoomSessionStateResponse>(res);
 }
 
 export async function fetchMyHostedRooms(): Promise<HostedRoomSummary[]> {
   const res = await authFetch('/api/me/rooms');
   const data = await parseJsonOrThrow<{ rooms: HostedRoomSummary[] }>(res);
   return data.rooms;
+}
+
+export async function closeHostedRoom(roomCode: string): Promise<void> {
+  const res = await authFetch(`/api/rooms/${encodeURIComponent(roomCode)}`, {
+    method: 'DELETE',
+  });
+  await parseJsonOrThrow<{ closed: boolean }>(res);
 }
 
 export async function fetchVideoMetadata(videoId: string): Promise<YouTubeMetaResponse> {

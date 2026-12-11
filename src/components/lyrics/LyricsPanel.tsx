@@ -387,48 +387,64 @@ export function LyricsPanel({
 
   const hasSyncedLines = Boolean(lyrics?.found && lyrics.lines.length > 0);
 
+  const isFullscreenVariant = variant === 'fullscreen';
+
   return (
     <section
       className={`${
         variant === 'stage' ? 'sr-panel' : ''
       } flex flex-col overflow-hidden relative ${containerHeightClass}`}
     >
-      {/* Clean Track Header + Compact Controls */}
-      <div className="px-4 py-3 border-b sr-divider flex items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-3 min-w-0">
-          <div
-            className="w-10 h-10 overflow-hidden shrink-0 flex items-center justify-center"
-            style={{
-              borderRadius: 'calc(var(--sr-radius-control) - 2px)',
-              backgroundColor: 'var(--sr-surface-2)',
-              border: '1px solid var(--sr-border)',
-            }}
-          >
-            {!vinylFailed ? (
-              <img
-                src={artworkSrc}
-                alt={trackTitle ? `Artwork for ${trackTitle}` : 'Track artwork'}
-                referrerPolicy="no-referrer"
-                onError={() => {
-                  if (!thumbFallback && videoId) setThumbFallback(true);
-                  else setVinylFailed(true);
-                }}
-                className="w-full h-full object-cover"
-              />
-            ) : (
-              <Music2 className="w-4 h-4 text-[var(--brand-accent)]" />
-            )}
+      {/* Clean Header: Full track details only in Fullscreen view; compact non-duplicating header when player is already visible */}
+      <div className="px-4 py-2.5 border-b sr-divider flex items-center justify-between gap-3 shrink-0">
+        {isFullscreenVariant ? (
+          <div className="flex items-center gap-3 min-w-0">
+            <div
+              className="w-10 h-10 overflow-hidden shrink-0 flex items-center justify-center"
+              style={{
+                borderRadius: 'calc(var(--sr-radius-control) - 2px)',
+                backgroundColor: 'var(--sr-surface-2)',
+                border: '1px solid var(--sr-border)',
+              }}
+            >
+              {!vinylFailed ? (
+                <img
+                  src={artworkSrc}
+                  alt={trackTitle ? `Artwork for ${trackTitle}` : 'Track artwork'}
+                  referrerPolicy="no-referrer"
+                  onError={() => {
+                    if (!thumbFallback && videoId) setThumbFallback(true);
+                    else setVinylFailed(true);
+                  }}
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <Music2 className="w-4 h-4 text-[var(--brand-accent)]" />
+              )}
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-sm font-display font-bold text-[var(--sr-text)] truncate">
+                {trackTitle || 'Lyrics'}
+              </h3>
+              <p className="text-xs text-[var(--sr-text-muted)] truncate">
+                {artistName ? `${artistName} · ` : ''}
+                {syncSummary}
+              </p>
+            </div>
           </div>
-          <div className="min-w-0">
-            <h3 className="text-sm font-display font-bold text-[var(--sr-text)] truncate">
-              {trackTitle || 'Lyrics'}
-            </h3>
-            <p className="text-xs text-[var(--sr-text-muted)] truncate">
-              {artistName ? `${artistName} · ` : ''}
-              {syncSummary}
-            </p>
+        ) : (
+          <div className="flex items-center gap-2 min-w-0">
+            <Music2 className="w-4 h-4 text-[var(--brand-accent)] shrink-0" />
+            <div className="min-w-0 flex items-baseline gap-2">
+              <h3 className="text-sm font-display font-bold text-[var(--sr-text)] shrink-0">
+                Lyrics
+              </h3>
+              <span className="text-[11px] text-[var(--sr-text-muted)] truncate">
+                {syncSummary}
+              </span>
+            </div>
           </div>
-        </div>
+        )}
 
         {/* Compact Toolbar */}
         <div className="flex items-center gap-1 shrink-0 relative" ref={popoverRef}>
@@ -617,8 +633,8 @@ export function LyricsPanel({
         </div>
       </div>
 
-      {/* Subtle Synced Playback Position Strip */}
-      {trackTitle && duration > 0 && (
+      {/* Synced Playback Position Strip — only in Fullscreen view where video player is hidden */}
+      {isFullscreenVariant && trackTitle && duration > 0 && (
         <div className="px-4 py-1.5 border-b sr-divider flex items-center gap-2.5 text-[11px] font-mono tabular-nums text-[var(--sr-text-muted)] shrink-0">
           <span>{formatTimestamp(liveTime)}</span>
           <div

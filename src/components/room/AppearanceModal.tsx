@@ -112,7 +112,7 @@ export function AppearanceModal({ open, onClose }: AppearanceModalProps) {
                       key={lang.id}
                       type="button"
                       onClick={() => setDraftLang(lang.id)}
-                      className="text-left p-3.5 transition-all"
+                      className="text-left p-3 transition-all flex flex-col gap-2.5"
                       style={{
                         borderRadius: 'var(--sr-radius-control)',
                         backgroundColor: selected ? 'var(--brand-accent-soft)' : 'var(--sr-surface-2)',
@@ -121,20 +121,54 @@ export function AppearanceModal({ open, onClose }: AppearanceModalProps) {
                           : '1px solid var(--sr-border)',
                       }}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-sm font-semibold text-[var(--sr-text)]">
-                          {lang.name}
+                      {/* Miniature live-token visual swatch showing each theme's signature texture & geometry */}
+                      <div
+                        data-design={lang.id}
+                        data-mode={previewResolvedMode}
+                        className="sr-page w-full h-11 px-2.5 flex items-center justify-between gap-2 overflow-hidden"
+                        style={{
+                          borderRadius: 'var(--sr-radius-control)',
+                          border: 'var(--sr-border-width) var(--sr-border-style) var(--sr-border-strong)',
+                        }}
+                      >
+                        <div className="sr-card px-2 py-1 flex items-center gap-1.5 min-w-0">
+                          <span
+                            className="w-2.5 h-2.5 shrink-0"
+                            style={{
+                              backgroundColor: 'var(--brand-accent)',
+                              borderRadius: 'var(--sr-radius-button)',
+                            }}
+                          />
+                          <span
+                            className="text-[10px] font-bold truncate"
+                            style={{
+                              fontFamily: 'var(--sr-font-heading)',
+                              color: 'var(--sr-text)',
+                            }}
+                          >
+                            {lang.shortName}
+                          </span>
+                        </div>
+                        <span
+                          className="sr-btn-primary px-2 py-0.5 text-[9px] font-bold shrink-0"
+                        >
+                          Play
                         </span>
-                        {selected && (
-                          <Check className="w-4 h-4 text-[var(--brand-accent)] shrink-0" />
-                        )}
                       </div>
-                      <p className="text-xs text-[var(--sr-text-secondary)] mt-1 leading-relaxed">
-                        {lang.tagline}
-                      </p>
-                      <p className="text-[11px] text-[var(--sr-text-muted)] mt-2">
-                        {lang.characteristics.join(' · ')}
-                      </p>
+
+                      <div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-sm font-semibold text-[var(--sr-text)]">
+                            {lang.name}
+                          </span>
+                          {selected && (
+                            <Check className="w-4 h-4 text-[var(--brand-accent)] shrink-0" />
+                          )}
+                        </div>
+                        <p className="text-xs text-[var(--sr-text-secondary)] mt-0.5 leading-snug">
+                          {lang.tagline}
+                        </p>
+                      </div>
                     </button>
                   );
                 })}

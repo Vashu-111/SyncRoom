@@ -34,6 +34,7 @@ export function UserSettingsModal({
     preferences.showFloatingReactions,
   );
   const [autoSyncDrift, setAutoSyncDrift] = useState(preferences.autoSyncDrift);
+  const [ambientLighting, setAmbientLighting] = useState(preferences.ambientLighting);
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -44,6 +45,7 @@ export function UserSettingsModal({
     setLyricsOffsetMs(preferences.lyricsOffsetMs);
     setShowFloatingReactions(preferences.showFloatingReactions);
     setAutoSyncDrift(preferences.autoSyncDrift);
+    setAmbientLighting(preferences.ambientLighting);
   }, [open, preferences]);
 
   if (!open) return null;
@@ -60,6 +62,7 @@ export function UserSettingsModal({
       lyricsOffsetMs,
       showFloatingReactions,
       autoSyncDrift,
+      ambientLighting,
     });
     onClose();
   };
@@ -276,6 +279,23 @@ export function UserSettingsModal({
                 type="checkbox"
                 checked={showFloatingReactions}
                 onChange={(e) => setShowFloatingReactions(e.target.checked)}
+                className="mt-1 h-4 w-4 accent-[#FF0033] rounded"
+              />
+            </label>
+
+            <label className="flex items-start justify-between gap-4 cursor-pointer">
+              <div>
+                <span className="text-sm font-medium text-[var(--sr-text)] block">
+                  Video ambient lighting
+                </span>
+                <span className="text-xs text-[var(--sr-text-muted)]">
+                  Cast a soft YouTube-style color glow around the video player.
+                </span>
+              </div>
+              <input
+                type="checkbox"
+                checked={ambientLighting}
+                onChange={(e) => setAmbientLighting(e.target.checked)}
                 className="mt-1 h-4 w-4 accent-[#FF0033] rounded"
               />
             </label>

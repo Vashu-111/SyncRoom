@@ -1,6 +1,8 @@
 import { useState, type FormEvent } from 'react';
-import { ArrowRight, Moon, Palette, Sun } from 'lucide-react';
+import { ArrowRight, Loader2, Maximize, Minimize, Moon, Palette, Sun, Trash2 } from 'lucide-react';
 import { BrandMark } from '../components/common/BrandMark.tsx';
+import { PWAInstallButton } from '../components/common/PWAInstallButton.tsx';
+import { useFullscreen } from '../hooks/useFullscreen.ts';
 import { DESIGN_LANGUAGES } from '../theme/designSystem.ts';
 import { useTheme } from '../theme/ThemeProvider.tsx';
 import { normalizeRoomCode } from '../utils/validators.ts';
@@ -10,6 +12,7 @@ interface LandingPageProps {
   hostedRooms: HostedRoomSummary[];
   onNavigateCreate: () => void;
   onNavigateJoin: (prefillCode?: string) => void;
+  onCloseHostedRoom?: (roomCode: string) => Promise<void> | void;
   onOpenAppearance: () => void;
   onOpenUserSettings: () => void;
 }
@@ -18,11 +21,14 @@ export function LandingPage({
   hostedRooms,
   onNavigateCreate,
   onNavigateJoin,
+  onCloseHostedRoom,
   onOpenAppearance,
   onOpenUserSettings,
 }: LandingPageProps) {
   const { designLanguage, resolvedMode, toggleQuickMode } = useTheme();
+  const { isFullscreen, isSupported: fullscreenSupported, toggleFullscreen } = useFullscreen();
   const [quickCode, setQuickCode] = useState('');
+  const [closingCode, setClosingCode] = useState<string | null>(null);
 
   const currentThemeMeta =
     DESIGN_LANGUAGES.find((d) => d.id === designLanguage) ?? DESIGN_LANGUAGES[0];
@@ -172,26 +178,58 @@ export function LandingPage({
                 <span className="font-mono tabular-nums">{hostedRooms.length} active</span>
               </div>
               <div className="divide-y sr-divider border sr-divider overflow-hidden" style={{ borderRadius: 'var(--sr-radius-panel)', backgroundColor: 'var(--sr-surface)' }}>
-                {hostedRooms.map((r) => (
-                  <button
-                    key={r.id}
-                    type="button"
-                    onClick={() => onNavigateJoin(r.roomCode)}
-                    className="w-full text-left px-4 py-3 hover:bg-[var(--sr-surface-2)] transition-colors flex items-center justify-between gap-3"
-                  >
-                    <div className="min-w-0">
-                      <p className="text-sm font-semibold text-[var(--sr-text)] truncate">
-                        {r.roomName}
-                      </p>
-                      <p className="text-xs text-[var(--sr-text-muted)] truncate">
-                        {r.currentMediaTitle || 'Ready for media'}
-                      </p>
+                {hostedRooms.map((r) => {
+                  const isClosing = closingCode === r.roomCode;
+                  return (
+                    <div
+                      key={r.id}
+                      className="flex items-center hover:bg-[var(--sr-surface-2)] transition-colors"
+                    >
+                      <button
+                        type="button"
+                        disabled={isClosing}
+                        onClick={() => onNavigateJoin(r.roomCode)}
+                        className="flex-1 min-w-0 text-left px-4 py-3 flex items-center justify-between gap-3 disabled:opacity-50"
+                      >
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-[var(--sr-text)] truncate">
+                            {r.roomName}
+                          </p>
+                          <p className="text-xs text-[var(--sr-text-muted)] truncate">
+                            {r.currentMediaTitle || 'Ready for media'}
+                          </p>
+                        </div>
+                        <span className="font-mono text-xs font-bold text-[var(--brand-accent)] shrink-0">
+                          {r.roomCode}
+                        </span>
+                      </button>
+                      {onCloseHostedRoom && (
+                        <button
+                          type="button"
+                          disabled={isClosing}
+                          onClick={async (e) => {
+                            e.stopPropagation();
+                            setClosingCode(r.roomCode);
+                            try {
+                              await onCloseHostedRoom(r.roomCode);
+                            } finally {
+                              setClosingCode((prev) => (prev === r.roomCode ? null : prev));
+                            }
+                          }}
+                          title="End & delete room"
+                          aria-label={`End and delete ${r.roomName}`}
+                          className="p-2 mr-2 rounded-lg text-[var(--sr-text-muted)] hover:text-[var(--brand-accent)] hover:bg-[var(--brand-accent-soft)] transition-colors shrink-0 disabled:opacity-50"
+                        >
+                          {isClosing ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Trash2 className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      )}
                     </div>
-                    <span className="font-mono text-xs font-bold text-[var(--brand-accent)] shrink-0">
-                      {r.roomCode}
-                    </span>
-                  </button>
-                ))}
+                  );
+                })}
               </div>
             </section>
           )}
@@ -202,7 +240,27 @@ export function LandingPage({
       <footer className="border-t sr-divider">
         <div className="max-w-5xl mx-auto px-4 sm:px-8 py-4 flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--sr-text-muted)]">
           <span>SyncRoom · Powered by the official YouTube IFrame Player API</span>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            <PWAInstallButton />
+            {fullscreenSupported && (
+              <button
+                type="button"
+                onClick={() => void toggleFullscreen()}
+                className="sr-btn-ghost h-8 px-2.5 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+              >
+                {isFullscreen ? (
+                  <>
+                    <Minimize className="w-3.5 h-3.5" />
+                    Exit Fullscreen
+                  </>
+                ) : (
+                  <>
+                    <Maximize className="w-3.5 h-3.5" />
+                    Fullscreen
+                  </>
+                )}
+              </button>
+            )}
             <button
               type="button"
               onClick={toggleQuickMode}
