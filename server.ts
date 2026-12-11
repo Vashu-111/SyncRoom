@@ -34,11 +34,14 @@ import {
   chatLimiter,
   commentLimiter,
   playbackCommandLimiter,
+  pollLimiter,
   reactionLimiter,
   roomCreateLimiter,
   roomLookupLimiter,
+  searchLimiter,
 } from './src/server/rateLimit.ts';
 import { fetchYouTubeOEmbed, pruneMetaCache } from './src/server/youtubeMeta.ts';
+import { pruneSearchCache, searchYouTubeVideos } from './src/server/youtubeSearch.ts';
 import {
   ALLOWED_REACTION_EMOJIS,
   validateDisplayName,
@@ -47,7 +50,14 @@ import {
   validateRoomName,
 } from './src/utils/validators.ts';
 import { parseYouTubeUrl } from './src/utils/urlParser.ts';
-import type { MediaSource, PlaybackStatus, PlaylistItem, RoomSettings } from './src/types/syncroom.ts';
+import type {
+  MediaSource,
+  Participant,
+  PlaybackStatus,
+  PlaylistItem,
+  RoomPoll,
+  RoomSettings,
+} from './src/types/syncroom.ts';
 
 const PORT = Number(process.env['PORT'] || 3000);
 const HOST_GRACE_PERIOD_MS = 45_000;
@@ -68,6 +78,27 @@ const roomSockets = new Map<string, Set<ConnectedClient>>();
 const hostGraceTimers = new Map<string, { timer: NodeJS.Timeout; endsAt: number }>();
 const emptyRoomTimers = new Map<string, NodeJS.Timeout>();
 const roomSettingsCache = new Map<string, RoomSettings>();
+const roomQueueEditors = new Map<string, Set<string>>();
+const roomPolls = new Map<string, RoomPoll[]>();
+
+function canEditRoomQueue(roomId: string, participantId: string, isHost: boolean): boolean {
+  if (isHost) return true;
+  return roomQueueEditors.get(roomId)?.has(participantId) ?? false;
+}
+
+function enrichParticipantsWithQueueAccess(roomId: string, list: Participant[]): Participant[] {
+  const editors = roomQueueEditors.get(roomId);
+  return list.map((p) => ({
+    ...p,
+    canEditQueue: p.isHost || Boolean(editors?.has(p.id)),
+  }));
+}
+
+function cleanupRoomMemoryState(roomId: string) {
+  roomSettingsCache.delete(roomId);
+  roomQueueEditors.delete(roomId);
+  roomPolls.delete(roomId);
+}
 
 function cancelEmptyRoomTimer(roomCode: string) {
   const timer = emptyRoomTimers.get(roomCode);
@@ -83,7 +114,7 @@ function scheduleEmptyRoomCleanup(roomCode: string, roomId: string) {
     emptyRoomTimers.delete(roomCode);
     const activeClients = roomSockets.get(roomCode);
     if (activeClients && activeClients.size > 0) return;
-    roomSettingsCache.delete(roomId);
+    cleanupRoomMemoryState(roomId);
     cancelHostGraceTimer(roomCode);
     await deleteRoomIfEmptyInDb(roomId);
   }, EMPTY_ROOM_CLEANUP_MS);
@@ -171,7 +202,10 @@ function scheduleHostGraceTimer(roomCode: string, roomId: string, disconnectedHo
         for (const client of clients) {
           client.isHost = client.participantId === nextHost.participantId;
         }
-        const participants = await getRoomParticipantsInDb(roomId);
+        const participants = enrichParticipantsWithQueueAccess(
+          roomId,
+          await getRoomParticipantsInDb(roomId),
+        );
         broadcastToRoom(roomCode, {
           type: 'room:host_changed',
           newHostParticipantId: nextHost.participantId,
@@ -197,6 +231,7 @@ async function startServer() {
   setInterval(() => {
     pruneLyricsCache();
     pruneMetaCache();
+    pruneSearchCache();
     void cleanupExpiredRooms();
   }, 5 * 60 * 1000);
 
@@ -243,7 +278,7 @@ async function startServer() {
       cancelEmptyRoomTimer(codeCheck.normalized);
       cancelHostGraceTimer(codeCheck.normalized);
       if (result.roomId) {
-        roomSettingsCache.delete(result.roomId);
+        cleanupRoomMemoryState(result.roomId);
       }
 
       broadcastToRoom(codeCheck.normalized, {
@@ -427,6 +462,12 @@ async function startServer() {
 
       cancelEmptyRoomTimer(codeCheck.normalized);
 
+      result.room.participants = enrichParticipantsWithQueueAccess(
+        result.room.id,
+        result.room.participants,
+      );
+      result.room.polls = roomPolls.get(result.room.id) ?? [];
+
       // If original room creator reclaimed host rights, sync live sockets immediately
       if (result.hostRestored) {
         cancelHostGraceTimer(codeCheck.normalized);
@@ -485,6 +526,12 @@ async function startServer() {
         res.status(404).json({ error: 'Room is no longer active.' });
         return;
       }
+
+      snapshot.participants = enrichParticipantsWithQueueAccess(
+        snapshot.id,
+        snapshot.participants,
+      );
+      snapshot.polls = roomPolls.get(snapshot.id) ?? [];
 
       res.json({
         room: snapshot,
@@ -562,6 +609,55 @@ async function startServer() {
       res.send(buf);
     } catch {
       res.status(502).end();
+    }
+  });
+
+  // Host-only built-in YouTube & YouTube Music search endpoint (zero API keys, SSRF-safe)
+  app.get('/api/media/search', async (req: Request, res: Response) => {
+    try {
+      const rl = searchLimiter.consume(getClientIp(req));
+      if (!rl.allowed) {
+        res.status(429).json({ error: 'Too many searches right now. Please wait a few seconds.' });
+        return;
+      }
+
+      const codeCheck = validateRoomCode(String(req.query['roomCode'] || ''));
+      if (!codeCheck.valid) {
+        res.status(400).json({ error: 'Valid room code is required to search.' });
+        return;
+      }
+
+      const token = String(req.headers['x-session-token'] || '').trim();
+      if (!token) {
+        res.status(401).json({ error: 'Missing room session token.' });
+        return;
+      }
+
+      const verified = await verifyParticipantSession(codeCheck.normalized, token);
+      if (!verified) {
+        res.status(401).json({ error: 'Session is invalid or expired.' });
+        return;
+      }
+
+      if (!verified.participant.isHost) {
+        res.status(403).json({ error: 'In-app search is only available to the room host.' });
+        return;
+      }
+
+      const query = String(req.query['q'] || '').trim().slice(0, 120);
+      if (query.length < 2) {
+        res.status(400).json({ error: 'Type at least 2 characters to search.' });
+        return;
+      }
+
+      const source: MediaSource =
+        req.query['source'] === 'youtube_music' ? 'youtube_music' : 'youtube';
+
+      const results = await searchYouTubeVideos(query, source);
+      res.json({ results });
+    } catch (error) {
+      console.error('GET /api/media/search failed:', error);
+      res.status(502).json({ error: 'Could not reach YouTube search right now. Try pasting a direct link.' });
     }
   });
 
@@ -715,6 +811,11 @@ async function startServer() {
           }
 
           roomSettingsCache.set(clientCtx.roomId, snapshot.settings);
+          snapshot.participants = enrichParticipantsWithQueueAccess(
+            clientCtx.roomId,
+            snapshot.participants,
+          );
+          snapshot.polls = roomPolls.get(clientCtx.roomId) ?? [];
 
           sendJson(ws, {
             type: 'room:snapshot',
@@ -963,11 +1064,11 @@ async function startServer() {
             }
 
             const mediaId =
-              typeof msg.mediaId === 'string' && /^[A-Za-z0-9_-]{11}$/.test(msg.mediaId)
+              typeof msg.mediaId === 'string' && /^[A-Za-z0-9_-]{10,80}$/.test(msg.mediaId)
                 ? msg.mediaId
-                : verified.room.currentMediaId;
+                : verified.room.currentMediaId || verified.room.currentPlaylistId;
             if (!mediaId) {
-              sendJson(ws, { type: 'error', message: 'Load a video before adding a timestamped comment.' });
+              sendJson(ws, { type: 'error', message: 'Load a video or song before adding a timestamped message.' });
               return;
             }
 
@@ -1059,7 +1160,10 @@ async function startServer() {
               }
             }
 
-            const participants = await getRoomParticipantsInDb(clientCtx.roomId);
+            const participants = enrichParticipantsWithQueueAccess(
+              clientCtx.roomId,
+              await getRoomParticipantsInDb(clientCtx.roomId),
+            );
             const foundTarget = participants.find((p) => p.id === targetId);
             if (foundTarget) newHostName = foundTarget.displayName;
 
@@ -1073,6 +1177,380 @@ async function startServer() {
             break;
           }
 
+          case 'participant:queue_access': {
+            if (!verified.participant.isHost) {
+              sendJson(ws, {
+                type: 'error',
+                message: 'Only the host can grant or revoke queue editing access.',
+              });
+              return;
+            }
+            const targetId = String(msg.targetParticipantId || '');
+            const allow = Boolean(msg.canEditQueue);
+            if (!targetId || targetId === clientCtx.participantId) return;
+
+            let editors = roomQueueEditors.get(clientCtx.roomId);
+            if (!editors) {
+              editors = new Set<string>();
+              roomQueueEditors.set(clientCtx.roomId, editors);
+            }
+            if (allow) {
+              editors.add(targetId);
+            } else {
+              editors.delete(targetId);
+            }
+
+            const participants = enrichParticipantsWithQueueAccess(
+              clientCtx.roomId,
+              await getRoomParticipantsInDb(clientCtx.roomId),
+            );
+            broadcastToRoom(clientCtx.roomCode, {
+              type: 'participants:updated',
+              participants,
+            });
+            const target = participants.find((p) => p.id === targetId);
+            if (target) {
+              broadcastToRoom(clientCtx.roomCode, {
+                type: 'info',
+                message: allow
+                  ? `${target.displayName} can now add and manage the queue.`
+                  : `Queue access removed for ${target.displayName}.`,
+              });
+            }
+            break;
+          }
+
+          case 'queue:add': {
+            if (!canEditRoomQueue(clientCtx.roomId, clientCtx.participantId, verified.participant.isHost)) {
+              sendJson(ws, {
+                type: 'error',
+                message: 'Ask the host for queue access to add videos directly.',
+              });
+              return;
+            }
+            const rl = playbackCommandLimiter.consume(clientCtx.participantId);
+            if (!rl.allowed) return;
+
+            const rawUrl = typeof msg.url === 'string' ? msg.url.trim() : '';
+            const rawVid = typeof msg.videoId === 'string' ? msg.videoId.trim() : '';
+            const source: MediaSource =
+              msg.source === 'youtube_music' ? 'youtube_music' : 'youtube';
+
+            let videoId = '';
+            let resolvedSource: MediaSource = source;
+            if (/^[A-Za-z0-9_-]{11}$/.test(rawVid)) {
+              videoId = rawVid;
+            } else if (rawUrl) {
+              const parsed = parseYouTubeUrl(rawUrl, source);
+              if (!parsed.valid || !parsed.videoId) {
+                sendJson(ws, {
+                  type: 'error',
+                  message: parsed.error || 'Please provide a valid YouTube video or song link.',
+                });
+                return;
+              }
+              videoId = parsed.videoId;
+              resolvedSource = parsed.source;
+            } else {
+              sendJson(ws, { type: 'error', message: 'Invalid video link.' });
+              return;
+            }
+
+            let title = typeof msg.title === 'string' && msg.title.trim() ? msg.title.trim().slice(0, 160) : '';
+            let author = typeof msg.author === 'string' && msg.author.trim() ? msg.author.trim().slice(0, 100) : '';
+            if (!title || !author) {
+              try {
+                const meta = await fetchYouTubeOEmbed(videoId);
+                title = title || meta.title;
+                author = author || meta.author;
+              } catch {
+                title = title || `YouTube Video (${videoId})`;
+                author = author || (resolvedSource === 'youtube_music' ? 'YouTube Music' : 'YouTube');
+              }
+            }
+
+            const existingQueue: PlaylistItem[] = Array.isArray(verified.room.playlistData)
+              ? verified.room.playlistData
+              : [];
+            if (existingQueue.length >= 100) {
+              sendJson(ws, { type: 'error', message: 'Queue limit reached (100 items max).' });
+              return;
+            }
+
+            const newItem: PlaylistItem = {
+              id: crypto.randomUUID(),
+              videoId,
+              title,
+              author,
+              source: resolvedSource,
+              addedBy: verified.participant.displayName,
+            };
+            const nextQueue = [...existingQueue, newItem];
+            const shouldAutoStart =
+              !verified.room.currentMediaId && !verified.room.currentPlaylistId;
+
+            const updated = await updateRoomPlaybackInDb(clientCtx.roomId, {
+              playlistData: nextQueue,
+              ...(shouldAutoStart
+                ? {
+                    mediaSource: resolvedSource,
+                    currentMediaId: newItem.videoId,
+                    currentPlaylistId: null,
+                    currentMediaTitle: newItem.title,
+                    currentMediaAuthor: newItem.author,
+                    currentMediaDuration: null,
+                    currentPosition: 0,
+                    playbackState: 'playing',
+                    playlistIndex: nextQueue.length - 1,
+                  }
+                : {}),
+            });
+
+            if (updated) {
+              const comments = updated.videoId
+                ? await getCommentsForMediaInDb(clientCtx.roomId, updated.videoId)
+                : [];
+              broadcastToRoom(clientCtx.roomCode, {
+                type: 'playback:state',
+                playback: updated,
+                ...(shouldAutoStart ? { comments } : {}),
+                serverTime: Date.now(),
+              });
+              broadcastToRoom(clientCtx.roomCode, {
+                type: 'info',
+                message: `${verified.participant.displayName} added "${newItem.title}" to the queue.`,
+              });
+            }
+            break;
+          }
+
+          case 'queue:remove': {
+            if (!canEditRoomQueue(clientCtx.roomId, clientCtx.participantId, verified.participant.isHost)) {
+              sendJson(ws, {
+                type: 'error',
+                message: 'You do not have permission to edit the queue.',
+              });
+              return;
+            }
+            const itemId = String(msg.itemId || '').trim();
+            if (!itemId) return;
+
+            const existingQueue: PlaylistItem[] = Array.isArray(verified.room.playlistData)
+              ? verified.room.playlistData
+              : [];
+            const idx = existingQueue.findIndex((i) => i.id === itemId);
+            if (idx === -1) return;
+
+            const curIdx = Math.max(0, Math.min(existingQueue.length - 1, verified.room.playlistIndex));
+            const isRemovingCurrent =
+              idx === curIdx && existingQueue[idx]?.videoId === verified.room.currentMediaId;
+            const nextQueue = existingQueue.filter((i) => i.id !== itemId);
+
+            let patch: Parameters<typeof updateRoomPlaybackInDb>[1];
+            if (nextQueue.length === 0) {
+              patch = {
+                playlistData: [],
+                playlistIndex: 0,
+                ...(isRemovingCurrent
+                  ? {
+                      currentMediaId: null,
+                      currentPlaylistId: null,
+                      currentMediaTitle: null,
+                      currentMediaAuthor: null,
+                      currentMediaDuration: null,
+                      currentPosition: 0,
+                      playbackState: 'idle',
+                    }
+                  : {}),
+              };
+            } else if (isRemovingCurrent) {
+              const nextIdx = Math.min(idx, nextQueue.length - 1);
+              const nextItem = nextQueue[nextIdx];
+              patch = {
+                playlistData: nextQueue,
+                playlistIndex: nextIdx,
+                mediaSource: nextItem.source,
+                currentMediaId: nextItem.videoId,
+                currentPlaylistId: null,
+                currentMediaTitle: nextItem.title,
+                currentMediaAuthor: nextItem.author,
+                currentMediaDuration: nextItem.duration ?? null,
+                currentPosition: 0,
+                playbackState: 'playing',
+              };
+            } else {
+              const nextIndex = Math.max(
+                0,
+                Math.min(nextQueue.length - 1, idx < curIdx ? curIdx - 1 : curIdx),
+              );
+              patch = { playlistData: nextQueue, playlistIndex: nextIndex };
+            }
+
+            const updated = await updateRoomPlaybackInDb(clientCtx.roomId, patch);
+            if (updated) {
+              const comments = updated.videoId
+                ? await getCommentsForMediaInDb(clientCtx.roomId, updated.videoId)
+                : [];
+              broadcastToRoom(clientCtx.roomCode, {
+                type: 'playback:state',
+                playback: updated,
+                ...(isRemovingCurrent ? { comments } : {}),
+                serverTime: Date.now(),
+              });
+            }
+            break;
+          }
+
+          case 'queue:select': {
+            if (!canEditRoomQueue(clientCtx.roomId, clientCtx.participantId, verified.participant.isHost)) {
+              sendJson(ws, {
+                type: 'error',
+                message: 'You do not have permission to change the active queue track.',
+              });
+              return;
+            }
+            const index = typeof msg.index === 'number' ? Math.floor(msg.index) : -1;
+            const existingQueue: PlaylistItem[] = Array.isArray(verified.room.playlistData)
+              ? verified.room.playlistData
+              : [];
+            const item = existingQueue[index];
+            if (!item) return;
+
+            const updated = await updateRoomPlaybackInDb(clientCtx.roomId, {
+              mediaSource: item.source,
+              currentMediaId: item.videoId,
+              currentPlaylistId: null,
+              currentMediaTitle: item.title,
+              currentMediaAuthor: item.author,
+              currentMediaDuration: item.duration ?? null,
+              currentPosition: 0,
+              playbackState: 'playing',
+              playlistIndex: index,
+            });
+
+            if (updated) {
+              const comments = await getCommentsForMediaInDb(clientCtx.roomId, item.videoId);
+              broadcastToRoom(clientCtx.roomCode, {
+                type: 'playback:state',
+                playback: updated,
+                comments,
+                serverTime: Date.now(),
+              });
+            }
+            break;
+          }
+
+          case 'poll:create': {
+            if (verified.participant.isMuted) {
+              sendJson(ws, { type: 'error', message: 'You are muted by the room host.' });
+              return;
+            }
+            const cachedSettings = roomSettingsCache.get(clientCtx.roomId);
+            if (cachedSettings && !cachedSettings.allowChat && !verified.participant.isHost) {
+              sendJson(ws, { type: 'error', message: 'Chat is disabled by the room host.' });
+              return;
+            }
+            const rl = pollLimiter.consume(clientCtx.participantId);
+            if (!rl.allowed) {
+              sendJson(ws, { type: 'error', message: 'Please wait a moment before creating another poll.' });
+              return;
+            }
+
+            const question = typeof msg.question === 'string' ? msg.question.replace(/\s+/g, ' ').trim().slice(0, 140) : '';
+            const rawOptions = Array.isArray(msg.options) ? msg.options : [];
+            const cleanedOptions: string[] = [];
+            const seenOpt = new Set<string>();
+            for (const opt of rawOptions) {
+              if (typeof opt !== 'string') continue;
+              const text = opt.replace(/\s+/g, ' ').trim().slice(0, 60);
+              if (!text || seenOpt.has(text.toLowerCase())) continue;
+              seenOpt.add(text.toLowerCase());
+              cleanedOptions.push(text);
+              if (cleanedOptions.length >= 5) break;
+            }
+
+            if (question.length < 2 || cleanedOptions.length < 2) {
+              sendJson(ws, {
+                type: 'error',
+                message: 'A poll needs a question and at least 2 distinct options.',
+              });
+              return;
+            }
+
+            const poll: RoomPoll = {
+              id: crypto.randomUUID(),
+              roomCode: clientCtx.roomCode,
+              creatorParticipantId: clientCtx.participantId,
+              creatorName: verified.participant.displayName,
+              question,
+              options: cleanedOptions.map((label) => ({
+                id: crypto.randomUUID(),
+                label,
+                voterIds: [],
+              })),
+              isClosed: false,
+              createdAt: new Date().toISOString(),
+            };
+
+            const existingPolls = roomPolls.get(clientCtx.roomId) ?? [];
+            const nextPolls = [...existingPolls.slice(-9), poll];
+            roomPolls.set(clientCtx.roomId, nextPolls);
+
+            broadcastToRoom(clientCtx.roomCode, {
+              type: 'poll:created',
+              poll,
+            });
+            break;
+          }
+
+          case 'poll:vote': {
+            const pollId = String(msg.pollId || '').trim();
+            const optionId = String(msg.optionId || '').trim();
+            if (!pollId || !optionId) return;
+
+            const polls = roomPolls.get(clientCtx.roomId);
+            if (!polls) return;
+            const poll = polls.find((p) => p.id === pollId);
+            if (!poll || poll.isClosed) return;
+            const targetOpt = poll.options.find((o) => o.id === optionId);
+            if (!targetOpt) return;
+
+            const voterId = clientCtx.participantId;
+            const alreadyVotedThis = targetOpt.voterIds.includes(voterId);
+            for (const opt of poll.options) {
+              opt.voterIds = opt.voterIds.filter((id) => id !== voterId);
+            }
+            if (!alreadyVotedThis) {
+              targetOpt.voterIds.push(voterId);
+            }
+
+            broadcastToRoom(clientCtx.roomCode, {
+              type: 'poll:updated',
+              poll,
+            });
+            break;
+          }
+
+          case 'poll:close': {
+            const pollId = String(msg.pollId || '').trim();
+            if (!pollId) return;
+            const polls = roomPolls.get(clientCtx.roomId);
+            if (!polls) return;
+            const poll = polls.find((p) => p.id === pollId);
+            if (!poll) return;
+
+            if (!verified.participant.isHost && poll.creatorParticipantId !== clientCtx.participantId) {
+              sendJson(ws, { type: 'error', message: 'Only the poll creator or host can close this poll.' });
+              return;
+            }
+            poll.isClosed = true;
+            broadcastToRoom(clientCtx.roomCode, {
+              type: 'poll:updated',
+              poll,
+            });
+            break;
+          }
+
           case 'participant:mute': {
             if (!verified.participant.isHost) {
               sendJson(ws, { type: 'error', message: 'Only the host can mute participants.' });
@@ -1081,7 +1559,10 @@ async function startServer() {
             const targetId = String(msg.targetParticipantId || '');
             const muted = Boolean(msg.isMuted);
             await setParticipantMutedInDb(clientCtx.roomId, targetId, muted);
-            const participants = await getRoomParticipantsInDb(clientCtx.roomId);
+            const participants = enrichParticipantsWithQueueAccess(
+              clientCtx.roomId,
+              await getRoomParticipantsInDb(clientCtx.roomId),
+            );
             broadcastToRoom(clientCtx.roomCode, { type: 'participants:updated', participants });
             break;
           }
@@ -1094,6 +1575,7 @@ async function startServer() {
             const targetId = String(msg.targetParticipantId || '');
             const removed = await removeParticipantInDb(clientCtx.roomId, targetId);
             if (removed) {
+              roomQueueEditors.get(clientCtx.roomId)?.delete(targetId);
               const clients = roomSockets.get(clientCtx.roomCode);
               if (clients) {
                 for (const c of clients) {
@@ -1107,7 +1589,10 @@ async function startServer() {
                   }
                 }
               }
-              const participants = await getRoomParticipantsInDb(clientCtx.roomId);
+              const participants = enrichParticipantsWithQueueAccess(
+                clientCtx.roomId,
+                await getRoomParticipantsInDb(clientCtx.roomId),
+              );
               broadcastToRoom(clientCtx.roomCode, { type: 'participants:updated', participants });
             }
             break;
@@ -1160,7 +1645,7 @@ async function startServer() {
             }
             cancelEmptyRoomTimer(clientCtx.roomCode);
             cancelHostGraceTimer(clientCtx.roomCode);
-            roomSettingsCache.delete(clientCtx.roomId);
+            cleanupRoomMemoryState(clientCtx.roomId);
             await closeRoomInDb(clientCtx.roomId);
             broadcastToRoom(clientCtx.roomCode, {
               type: 'room:closed',
@@ -1207,7 +1692,10 @@ async function startServer() {
           scheduleEmptyRoomCleanup(roomCode, roomId);
           return;
         }
-        const participants = await getRoomParticipantsInDb(roomId);
+        const participants = enrichParticipantsWithQueueAccess(
+          roomId,
+          await getRoomParticipantsInDb(roomId),
+        );
         broadcastToRoom(roomCode, { type: 'participants:updated', participants });
 
         if (isHost && roomSockets.has(roomCode) && (roomSockets.get(roomCode)?.size ?? 0) > 0) {

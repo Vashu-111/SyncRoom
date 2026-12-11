@@ -7,6 +7,7 @@ interface PlaylistQueuePanelProps {
   currentVideoId: string | null;
   currentPlaylistId: string | null;
   isHost: boolean;
+  canEditQueue: boolean;
   onSelectIndex: (index: number) => void;
   onRemoveItem: (id: string) => void;
   onPlayPrev: () => void;
@@ -21,6 +22,7 @@ export function PlaylistQueuePanel({
   currentVideoId,
   currentPlaylistId,
   isHost,
+  canEditQueue,
   onSelectIndex,
   onRemoveItem,
   onPlayPrev,
@@ -31,6 +33,7 @@ export function PlaylistQueuePanel({
   const isMusic = mediaSource === 'youtube_music';
   const hasPrev = playlist.length > 1 && playlistIndex > 0;
   const hasNext = playlist.length > 1 && playlistIndex < playlist.length - 1;
+  const canControlQueue = isHost || canEditQueue;
 
   return (
     <div className="flex flex-col h-full min-h-0">
@@ -49,12 +52,12 @@ export function PlaylistQueuePanel({
         </span>
 
         <div className="flex items-center gap-1 shrink-0">
-          {isHost && (playlist.length > 1 || currentPlaylistId) && (
+          {canControlQueue && (playlist.length > 1 || (isHost && currentPlaylistId)) && (
             <>
               <button
                 type="button"
                 onClick={onPlayPrev}
-                disabled={!hasPrev && !currentPlaylistId}
+                disabled={!hasPrev && !(isHost && currentPlaylistId)}
                 title={isMusic ? 'Previous track' : 'Previous item'}
                 aria-label={isMusic ? 'Previous track' : 'Previous item'}
                 className="sr-btn-ghost h-7 w-7 flex items-center justify-center disabled:opacity-35"
@@ -64,7 +67,7 @@ export function PlaylistQueuePanel({
               <button
                 type="button"
                 onClick={onPlayNext}
-                disabled={!hasNext && !currentPlaylistId}
+                disabled={!hasNext && !(isHost && currentPlaylistId)}
                 title={isMusic ? 'Next track' : 'Next item'}
                 aria-label={isMusic ? 'Next track' : 'Next item'}
                 className="sr-btn-ghost h-7 w-7 flex items-center justify-center disabled:opacity-35"
@@ -73,14 +76,18 @@ export function PlaylistQueuePanel({
               </button>
             </>
           )}
-          {isHost && onFocusAddUrl && (
+          {canControlQueue && onFocusAddUrl && (
             <button
               type="button"
               onClick={onFocusAddUrl}
               className="sr-btn-secondary h-7 px-2.5 text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap"
             >
               <Plus className="w-3 h-3" />
-              {isMusic ? 'Add track / playlist' : 'Add link'}
+              {isHost
+                ? isMusic
+                  ? 'Add track / playlist'
+                  : 'Add link'
+                : 'Add to queue'}
             </button>
           )}
         </div>
@@ -116,9 +123,11 @@ export function PlaylistQueuePanel({
           <p className="text-xs text-[var(--sr-text-muted)] mt-1 max-w-[240px] leading-relaxed">
             {isHost
               ? isMusic
-                ? 'Paste any YouTube Music song, album, or playlist link below the player to load or queue tracks.'
-                : 'Paste YouTube or YouTube Music video, song, or playlist links below the player to queue them.'
-              : 'Tracks and playlists queued by the host will appear here in playback order.'}
+                ? 'Search or paste any YouTube Music song, album, or playlist below the player to queue tracks.'
+                : 'Search or paste YouTube video, song, or playlist links below the player to queue them.'
+              : canEditQueue
+                ? 'You have Queue DJ access. Paste any YouTube or YouTube Music link below the player to add it to the queue.'
+                : 'Tracks and playlists queued by the host will appear here in playback order.'}
           </p>
         </div>
       ) : (
@@ -128,9 +137,9 @@ export function PlaylistQueuePanel({
             return (
               <li
                 key={item.id}
-                onClick={isHost && !isCurrent ? () => onSelectIndex(idx) : undefined}
+                onClick={canControlQueue && !isCurrent ? () => onSelectIndex(idx) : undefined}
                 className={`px-3.5 py-2.5 flex items-center justify-between gap-2.5 transition-colors hover:bg-[var(--sr-surface-2)]/60 ${
-                  isHost && !isCurrent ? 'cursor-pointer' : ''
+                  canControlQueue && !isCurrent ? 'cursor-pointer' : ''
                 }`}
                 style={{
                   backgroundColor: isCurrent ? 'var(--brand-accent-soft)' : undefined,
@@ -186,7 +195,7 @@ export function PlaylistQueuePanel({
                   </div>
                 </div>
 
-                {isHost && (
+                {canControlQueue && (
                   <div className="flex items-center gap-1 shrink-0">
                     {!isCurrent && (
                       <button

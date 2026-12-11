@@ -1,6 +1,38 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* Typed CSS <color> properties enable smooth GPU cross-fading of multi-stop ambient gradients */
+@property --sr-amb-tl {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: rgba(255, 0, 51, 0);
+}
+@property --sr-amb-tr {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: rgba(255, 0, 51, 0);
+}
+@property --sr-amb-bl {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: rgba(255, 0, 51, 0);
+}
+@property --sr-amb-br {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: rgba(255, 0, 51, 0);
+}
+@property --sr-amb-core {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: rgba(255, 0, 51, 0);
+}
+@property --sr-amb-far {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: rgba(255, 0, 51, 0);
+}
+
 @theme {
   --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
   --font-sans: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
@@ -10,7 +42,7 @@
 /* ============================================================================
    SYNCROOM UNIFIED DESIGN TOKEN SYSTEM
    Primary Brand Accent: YouTube-inspired Red (#FF0033) — ALWAYS preserved
-   Live Video Dynamic Atmosphere: --sr-dyn-r/g/b & --sr-dyn2-r/g/b
+   Live Video Dynamic Atmosphere: --sr-dyn-r/g/b & --sr-amb-*
    6 Distinct Design Languages x Light & Dark Appearances
    ============================================================================ */
 
@@ -648,19 +680,30 @@
   border-style: var(--sr-border-style);
 }
 
-/* YouTube-style Ambient Lighting live reactive halo behind the active video player */
+/* YouTube-style Ambient Lighting — wide-distance optical spill with GPU-smooth color transitions */
 @keyframes sr-ambient-breathe {
   0%, 100% {
-    transform: scale(1.06) translate3d(0, 0, 0);
+    transform: scale(1.02) translate3d(0, 0, 0);
   }
   50% {
-    transform: scale(1.13) translate3d(0, 3px, 0);
+    transform: scale(1.07) translate3d(0, 4px, 0);
   }
 }
 
-.sr-ambient-halo {
-  animation: sr-ambient-breathe 9s ease-in-out infinite;
+.sr-ambient-layer {
+  transition:
+    --sr-amb-tl 2400ms ease-in-out,
+    --sr-amb-tr 2400ms ease-in-out,
+    --sr-amb-bl 2400ms ease-in-out,
+    --sr-amb-br 2400ms ease-in-out,
+    --sr-amb-core 2400ms ease-in-out,
+    --sr-amb-far 2800ms ease-in-out,
+    opacity 900ms ease;
   will-change: transform, opacity;
+}
+
+.sr-ambient-halo {
+  animation: sr-ambient-breathe 11s ease-in-out infinite;
 }
 
 /* Custom subtle scrollbars */

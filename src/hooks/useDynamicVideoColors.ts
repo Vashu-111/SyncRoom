@@ -21,7 +21,8 @@ export interface LiveAmbientColors extends FrameColorZones {
   pulse: number;
 }
 
-const FRAME_SLOTS = ['hqdefault', '1', '2', '3'] as const;
+// Prefer actual video frames (1, 2, 3) first so ambient color reflects real video scenes rather than just the cover thumbnail
+const VIDEO_FRAME_SLOTS = ['1', '2', '3', 'hqdefault'] as const;
 
 const NEUTRAL_RGB: RgbColor = { r: 255, g: 0, b: 51 };
 
@@ -70,13 +71,20 @@ function hslToRgb(h: number, s: number, l: number): RgbColor {
 }
 
 /**
- * Ensures extracted ambient colors stay rich and luminous rather than muddy gray or pure black.
+ * Keeps ambient tones natural and soft (never blown-out neon, never muddy gray).
  */
-function refineAmbientTone(rgb: RgbColor, minLight = 0.34, maxLight = 0.64): RgbColor {
+function refineAmbientTone(rgb: RgbColor, minLight = 0.30, maxLight = 0.58): RgbColor {
   const hsl = rgbToHsl(rgb);
-  const boostedS = hsl.s < 0.08 ? hsl.s : Math.min(0.86, Math.max(0.32, hsl.s * 1.28));
+  const balancedS = hsl.s < 0.06 ? hsl.s : Math.min(0.74, Math.max(0.24, hsl.s * 1.08));
   const balancedL = Math.max(minLight, Math.min(maxLight, hsl.l));
-  return hslToRgb(hsl.h, boostedS, balancedL);
+  return hslToRgb(hsl.h, balancedS, balancedL);
+}
+
+function colorDistance(a: RgbColor, b: RgbColor): number {
+  const dr = a.r - b.r;
+  const dg = a.g - b.g;
+  const db = a.b - b.b;
+  return Math.sqrt(dr * dr + dg * dg + db * db);
 }
 
 function lerpRgb(a: RgbColor, b: RgbColor, t: number): RgbColor {
@@ -118,11 +126,13 @@ function sampleRegionAverage(
       const r = data[idx];
       const g = data[idx + 1];
       const b = data[idx + 2];
-      // Prefer chromatic pixels over pure black/white letterbox pixels
       const max = Math.max(r, g, b);
       const min = Math.min(r, g, b);
       const sat = max === 0 ? 0 : (max - min) / max;
-      const weight = 0.25 + sat * 1.6;
+      const luma = (r + g + b) / 765;
+      // Ignore near-black letterbox pixels and pure-white text blowouts
+      if (luma < 0.04 || luma > 0.96) continue;
+      const weight = 0.25 + sat * 1.45;
       rSum += r * weight;
       gSum += g * weight;
       bSum += b * weight;
@@ -138,19 +148,24 @@ function sampleRegionAverage(
   });
 }
 
-function extractZonesFromImage(img: HTMLImageElement): FrameColorZones | null {
+interface ExtractedFrameInfo {
+  zones: FrameColorZones;
+  palette: RgbColor[];
+}
+
+function extractFrameInfo(img: HTMLImageElement): ExtractedFrameInfo | null {
   const canvas = document.createElement('canvas');
-  const W = 32;
-  const H = 18;
+  const W = 40;
+  const H = 22;
   canvas.width = W;
   canvas.height = H;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) return null;
 
-  // Crop top/bottom 12% of 4:3 YouTube thumbnails to ignore black letterbox bars
   const srcH = img.naturalHeight || 360;
   const srcW = img.naturalWidth || 480;
-  const cropY = Math.round(srcH * 0.13);
+  // Crop top/bottom 14% of 4:3 YouTube stills to eliminate black letterbox bars
+  const cropY = Math.round(srcH * 0.14);
   const cropH = Math.max(1, srcH - cropY * 2);
 
   ctx.drawImage(img, 0, cropY, srcW, cropH, 0, 0, W, H);
@@ -164,15 +179,15 @@ function extractZonesFromImage(img: HTMLImageElement): FrameColorZones | null {
   const bottomLeft = sampleRegionAverage(data, W, 0, halfH, halfW, H);
   const bottomRight = sampleRegionAverage(data, W, halfW, halfH, W, H);
 
-  // Build 12 hue buckets to pick the richest dominant + distinct secondary color
+  // Build 12 hue buckets to find the richest real color clusters in this frame
   const buckets = Array.from({ length: 12 }, () => ({ r: 0, g: 0, b: 0, score: 0 }));
   for (let i = 0; i < data.length; i += 4) {
     const r = data[i];
     const g = data[i + 1];
     const b = data[i + 2];
     const hsl = rgbToHsl({ r, g, b });
-    if (hsl.l < 0.08 || hsl.l > 0.94) continue;
-    const score = 0.2 + hsl.s * hsl.s * 2.4;
+    if (hsl.l < 0.08 || hsl.l > 0.93) continue;
+    const score = 0.22 + hsl.s * hsl.s * 2.1;
     const bucketIdx = Math.min(11, Math.floor(hsl.h * 12));
     buckets[bucketIdx].r += r * score;
     buckets[bucketIdx].g += g * score;
@@ -182,40 +197,134 @@ function extractZonesFromImage(img: HTMLImageElement): FrameColorZones | null {
 
   const ranked = buckets
     .map((bk, idx) => ({ ...bk, idx }))
-    .filter((bk) => bk.score > 0.5)
+    .filter((bk) => bk.score > 0.45)
     .sort((a, b) => b.score - a.score);
 
-  const dominant =
-    ranked.length > 0
-      ? refineAmbientTone({
-          r: clampByte(ranked[0].r / ranked[0].score),
-          g: clampByte(ranked[0].g / ranked[0].score),
-          b: clampByte(ranked[0].b / ranked[0].score),
-        })
-      : topLeft;
+  const palette: RgbColor[] = [];
+  for (const bk of ranked) {
+    const tone = refineAmbientTone({
+      r: clampByte(bk.r / bk.score),
+      g: clampByte(bk.g / bk.score),
+      b: clampByte(bk.b / bk.score),
+    });
+    if (palette.every((existing) => colorDistance(existing, tone) > 34)) {
+      palette.push(tone);
+      if (palette.length >= 4) break;
+    }
+  }
 
-  // Pick a secondary hue that's at least 2 hue buckets away from dominant for tasteful contrast
-  const distinctSecondary = ranked.find((bk) => {
-    const dist = Math.min(
-      Math.abs(bk.idx - ranked[0].idx),
-      12 - Math.abs(bk.idx - ranked[0].idx),
-    );
-    return dist >= 2;
-  });
+  const dominant = palette[0] ?? topLeft;
+  const secondary = palette[1] ?? bottomRight;
 
-  const secondary = distinctSecondary
-    ? refineAmbientTone(
-        {
-          r: clampByte(distinctSecondary.r / distinctSecondary.score),
-          g: clampByte(distinctSecondary.g / distinctSecondary.score),
-          b: clampByte(distinctSecondary.b / distinctSecondary.score),
-        },
-        0.32,
-        0.58,
-      )
-    : bottomRight;
+  return {
+    zones: { dominant, secondary, topLeft, topRight, bottomLeft, bottomRight },
+    palette: palette.length > 0 ? palette : [topLeft, topRight, bottomLeft, bottomRight],
+  };
+}
 
-  return { dominant, secondary, topLeft, topRight, bottomLeft, bottomRight };
+/**
+ * Builds a rich multi-scene color timeline from the extracted video frames.
+ * - For real multi-scene videos (frames 1, 2, 3 differ), uses those genuine video frames
+ *   plus rotated/blended lighting phases so colors actively evolve as scenes change.
+ * - For static album-art music videos (frames are identical), creates natural lighting shifts
+ *   purely from the real artwork's extracted edge & cluster colors (zero artificial rainbow colors).
+ */
+function buildSceneSequence(infos: ExtractedFrameInfo[]): FrameColorZones[] {
+  if (infos.length === 0) return [];
+  const baseZones = infos.map((info) => info.zones);
+
+  // Measure inter-frame color variance across the real video stills
+  let maxDiff = 0;
+  for (let i = 0; i < baseZones.length; i++) {
+    for (let j = i + 1; j < baseZones.length; j++) {
+      maxDiff = Math.max(
+        maxDiff,
+        colorDistance(baseZones[i].dominant, baseZones[j].dominant),
+        colorDistance(baseZones[i].topLeft, baseZones[j].topLeft),
+        colorDistance(baseZones[i].bottomRight, baseZones[j].bottomRight),
+      );
+    }
+  }
+
+  if (baseZones.length >= 3 && maxDiff > 28) {
+    // Distinct video scenes exist! Build an 8-scene live sequence cycling through actual video moments
+    const [f0, f1, f2] = baseZones;
+    const f3 = baseZones[3] ?? interpolateZones(f0, f2, 0.5);
+    return [
+      f0,
+      {
+        dominant: lerpRgb(f0.dominant, f1.dominant, 0.55),
+        secondary: f1.secondary,
+        topLeft: f1.topLeft,
+        topRight: f0.topRight,
+        bottomLeft: f0.bottomLeft,
+        bottomRight: f1.bottomRight,
+      },
+      f1,
+      {
+        dominant: lerpRgb(f1.dominant, f2.dominant, 0.55),
+        secondary: f2.secondary,
+        topLeft: f1.topLeft,
+        topRight: f2.topRight,
+        bottomLeft: f2.bottomLeft,
+        bottomRight: f1.bottomRight,
+      },
+      f2,
+      {
+        dominant: lerpRgb(f2.dominant, f3.dominant, 0.5),
+        secondary: f0.secondary,
+        topLeft: f2.bottomLeft,
+        topRight: f3.topRight,
+        bottomLeft: f3.bottomLeft,
+        bottomRight: f0.topLeft,
+      },
+      f3,
+      {
+        dominant: lerpRgb(f3.dominant, f0.dominant, 0.55),
+        secondary: f1.secondary,
+        topLeft: f0.topRight,
+        topRight: f0.topLeft,
+        bottomLeft: f1.bottomRight,
+        bottomRight: f0.bottomLeft,
+      },
+    ];
+  }
+
+  // Static cover-art video: orbit the real extracted artwork colors gracefully across the 4 lighting zones
+  const first = infos[0];
+  const p = first.palette;
+  const c0 = p[0] ?? first.zones.topLeft;
+  const c1 = p[1] ?? first.zones.topRight;
+  const c2 = p[2] ?? first.zones.bottomLeft;
+  const c3 = p[3] ?? first.zones.bottomRight;
+
+  return [
+    first.zones,
+    {
+      dominant: c1,
+      secondary: c2,
+      topLeft: c1,
+      topRight: c2,
+      bottomLeft: c0,
+      bottomRight: c3,
+    },
+    {
+      dominant: c2,
+      secondary: c0,
+      topLeft: c2,
+      topRight: c3,
+      bottomLeft: c1,
+      bottomRight: c0,
+    },
+    {
+      dominant: lerpRgb(c0, c3, 0.45),
+      secondary: c1,
+      topLeft: c3,
+      topRight: c0,
+      bottomLeft: c2,
+      bottomRight: c1,
+    },
+  ];
 }
 
 function loadImage(src: string): Promise<HTMLImageElement | null> {
@@ -229,13 +338,17 @@ function loadImage(src: string): Promise<HTMLImageElement | null> {
   });
 }
 
-// In-memory client cache so switching back to a track in a playlist is instant
-const videoFramesCache = new Map<string, FrameColorZones[]>();
+function rgbCss(c: RgbColor, alpha = 1): string {
+  return alpha >= 1 ? `rgb(${c.r}, ${c.g}, ${c.b})` : `rgba(${c.r}, ${c.g}, ${c.b}, ${alpha})`;
+}
+
+// Client-side cache so jumping between playlist tracks responds immediately
+const videoSceneCache = new Map<string, FrameColorZones[]>();
 
 /**
- * Samples all 4 official YouTube video frames via our same-origin proxy, interpolates
- * them live against the current playback timeline (liveTime / duration), and writes
- * smooth dynamic CSS color tokens onto :root while keeping --brand-accent (#FF0033) intact.
+ * Samples real YouTube video frames (1.jpg, 2.jpg, 3.jpg, hqdefault.jpg) via our same-origin
+ * proxy, builds a multi-scene lighting timeline, shifts smoothly during active playback every
+ * few seconds (and immediately on seek), and writes GPU-interpolated CSS color tokens onto :root.
  */
 export function useDynamicVideoColors(params: {
   videoId: string | null;
@@ -245,53 +358,46 @@ export function useDynamicVideoColors(params: {
   enabled: boolean;
 }): LiveAmbientColors {
   const { videoId, liveTime, duration, isPlaying, enabled } = params;
-  const [frames, setFrames] = useState<FrameColorZones[] | null>(null);
+  const [scenes, setScenes] = useState<FrameColorZones[] | null>(null);
   const [phaseTick, setPhaseTick] = useState(0);
   const mountedVideoRef = useRef<string | null>(null);
 
   useEffect(() => {
     mountedVideoRef.current = videoId;
     if (!videoId) {
-      setFrames(null);
+      setScenes(null);
       return;
     }
 
-    const cached = videoFramesCache.get(videoId);
+    const cached = videoSceneCache.get(videoId);
     if (cached && cached.length > 0) {
-      setFrames(cached);
+      setScenes(cached);
       return;
     }
 
     let cancelled = false;
     void (async () => {
-      // Load hqdefault first for immediate color lock, then frames 1, 2, 3 for timeline reactivity
-      const firstImg = await loadImage(`/api/media/thumb/${videoId}/${FRAME_SLOTS[0]}`);
-      if (cancelled || mountedVideoRef.current !== videoId) return;
-      const firstZone = firstImg ? extractZonesFromImage(firstImg) : null;
-      if (firstZone) {
-        setFrames([firstZone]);
-      }
-
-      const restImgs = await Promise.all(
-        FRAME_SLOTS.slice(1).map((slot) => loadImage(`/api/media/thumb/${videoId}/${slot}`)),
+      // Load real video frames 1, 2, 3 + hqdefault in parallel so we don't get stuck on cover art
+      const loaded = await Promise.all(
+        VIDEO_FRAME_SLOTS.map((slot) => loadImage(`/api/media/thumb/${videoId}/${slot}`)),
       );
       if (cancelled || mountedVideoRef.current !== videoId) return;
 
-      const allZones: FrameColorZones[] = [];
-      if (firstZone) allZones.push(firstZone);
-      for (const img of restImgs) {
+      const infos: ExtractedFrameInfo[] = [];
+      for (const img of loaded) {
         if (!img) continue;
-        const z = extractZonesFromImage(img);
-        if (z) allZones.push(z);
+        const info = extractFrameInfo(img);
+        if (info) infos.push(info);
       }
 
-      if (allZones.length > 0) {
-        if (videoFramesCache.size >= 40) {
-          const oldest = videoFramesCache.keys().next().value;
-          if (oldest) videoFramesCache.delete(oldest);
+      if (infos.length > 0) {
+        const sequence = buildSceneSequence(infos);
+        if (videoSceneCache.size >= 40) {
+          const oldest = videoSceneCache.keys().next().value;
+          if (oldest) videoSceneCache.delete(oldest);
         }
-        videoFramesCache.set(videoId, allZones);
-        setFrames(allZones);
+        videoSceneCache.set(videoId, sequence);
+        setScenes(sequence);
       }
     })();
 
@@ -300,18 +406,18 @@ export function useDynamicVideoColors(params: {
     };
   }, [videoId]);
 
-  // Smooth live rhythmic drift while video is actively playing so ambient mode feels alive
+  // Smooth periodic live cadence while playing so lighting breathes and transitions smoothly
   useEffect(() => {
     if (!isPlaying || !videoId) return;
     const timer = window.setInterval(() => {
       setPhaseTick((t) => (t + 1) % 3600);
-    }, 1200);
+    }, 1500);
     return () => window.clearInterval(timer);
   }, [isPlaying, videoId]);
 
-  // Compute current timeline-interpolated 4-corner + dominant/secondary color zones
+  // Compute current live scene colors driven by playback timestamp (shifts visibly every ~5s + instant on seek)
   const liveColors = useMemo<LiveAmbientColors>(() => {
-    if (!videoId || !frames || frames.length === 0) {
+    if (!videoId || !scenes || scenes.length === 0) {
       return {
         active: false,
         pulse: 0,
@@ -324,38 +430,32 @@ export function useDynamicVideoColors(params: {
       };
     }
 
-    if (frames.length === 1) {
+    if (scenes.length === 1) {
       return {
-        ...frames[0],
+        ...scenes[0],
         active: true,
-        pulse: isPlaying ? 0.5 + 0.5 * Math.sin(phaseTick * 0.65) : 0.2,
+        pulse: isPlaying ? 0.5 + 0.5 * Math.sin(phaseTick * 0.55) : 0.2,
       };
     }
 
-    // Map playback progress smoothly across all extracted video frames (0 -> 1 -> 2 -> 3)
-    const rawProgress =
-      duration > 5
-        ? Math.max(0, Math.min(0.999, liveTime / duration))
-        : ((phaseTick * 0.04) % 1);
+    // Combine macro video position (for genuine seek response) with active ~5.5s scene cadence
+    const macroOffset = duration > 15 ? (liveTime / duration) * scenes.length : 0;
+    const liveCycle = liveTime / 5.5;
+    const combinedPos = (liveCycle + macroOffset * 0.65) % scenes.length;
 
-    // Subtle live micro-oscillation when playing so colors gently breathe around the current moment
-    const microShift = isPlaying ? Math.sin(liveTime * 0.35 + phaseTick * 0.4) * 0.06 : 0;
-    const clampedProgress = Math.max(0, Math.min(0.999, rawProgress + microShift));
+    const idxA = Math.floor(combinedPos);
+    const idxB = (idxA + 1) % scenes.length;
+    const frac = combinedPos - idxA;
 
-    const scaled = clampedProgress * (frames.length - 1);
-    const idxA = Math.floor(scaled);
-    const idxB = Math.min(frames.length - 1, idxA + 1);
-    const frac = scaled - idxA;
-
-    const interpolated = interpolateZones(frames[idxA], frames[idxB], frac);
+    const interpolated = interpolateZones(scenes[idxA], scenes[idxB], frac);
     return {
       ...interpolated,
       active: true,
-      pulse: isPlaying ? 0.5 + 0.5 * Math.sin(liveTime * 0.9 + phaseTick * 0.5) : 0.15,
+      pulse: isPlaying ? 0.5 + 0.5 * Math.sin(liveTime * 0.6 + phaseTick * 0.35) : 0.18,
     };
-  }, [videoId, frames, liveTime, duration, isPlaying, phaseTick]);
+  }, [videoId, scenes, liveTime, duration, isPlaying, phaseTick]);
 
-  // Sync live dynamic video colors into CSS custom properties on :root (preserving --brand-accent #FF0033!)
+  // Sync live colors to :root CSS variables & registered @property <color> tokens (accent red #FF0033 stays intact)
   useEffect(() => {
     const root = document.documentElement;
     if (!liveColors.active || !enabled) {
@@ -366,6 +466,12 @@ export function useDynamicVideoColors(params: {
       root.style.removeProperty('--sr-dyn2-r');
       root.style.removeProperty('--sr-dyn2-g');
       root.style.removeProperty('--sr-dyn2-b');
+      root.style.setProperty('--sr-amb-tl', 'rgba(255, 0, 51, 0)');
+      root.style.setProperty('--sr-amb-tr', 'rgba(255, 0, 51, 0)');
+      root.style.setProperty('--sr-amb-bl', 'rgba(255, 0, 51, 0)');
+      root.style.setProperty('--sr-amb-br', 'rgba(255, 0, 51, 0)');
+      root.style.setProperty('--sr-amb-core', 'rgba(255, 0, 51, 0)');
+      root.style.setProperty('--sr-amb-far', 'rgba(255, 0, 51, 0)');
       return;
     }
 
@@ -376,6 +482,14 @@ export function useDynamicVideoColors(params: {
     root.style.setProperty('--sr-dyn2-r', String(liveColors.secondary.r));
     root.style.setProperty('--sr-dyn2-g', String(liveColors.secondary.g));
     root.style.setProperty('--sr-dyn2-b', String(liveColors.secondary.b));
+
+    // GPU-interpolated ambient stops (moderate, refined color intensity — distance comes from wide glow spread)
+    root.style.setProperty('--sr-amb-tl', rgbCss(liveColors.topLeft, 0.56));
+    root.style.setProperty('--sr-amb-tr', rgbCss(liveColors.topRight, 0.52));
+    root.style.setProperty('--sr-amb-bl', rgbCss(liveColors.bottomLeft, 0.48));
+    root.style.setProperty('--sr-amb-br', rgbCss(liveColors.bottomRight, 0.50));
+    root.style.setProperty('--sr-amb-core', rgbCss(liveColors.dominant, 0.36));
+    root.style.setProperty('--sr-amb-far', rgbCss(liveColors.secondary, 0.32));
   }, [liveColors, enabled]);
 
   // Clean up dynamic CSS variables when leaving the Watch Room
@@ -389,6 +503,12 @@ export function useDynamicVideoColors(params: {
       root.style.removeProperty('--sr-dyn2-r');
       root.style.removeProperty('--sr-dyn2-g');
       root.style.removeProperty('--sr-dyn2-b');
+      root.style.setProperty('--sr-amb-tl', 'rgba(255, 0, 51, 0)');
+      root.style.setProperty('--sr-amb-tr', 'rgba(255, 0, 51, 0)');
+      root.style.setProperty('--sr-amb-bl', 'rgba(255, 0, 51, 0)');
+      root.style.setProperty('--sr-amb-br', 'rgba(255, 0, 51, 0)');
+      root.style.setProperty('--sr-amb-core', 'rgba(255, 0, 51, 0)');
+      root.style.setProperty('--sr-amb-far', 'rgba(255, 0, 51, 0)');
     };
   }, []);
 

@@ -10,6 +10,7 @@ import type {
   PlaybackState,
   PlaybackStatus,
   PlaylistItem,
+  RoomPoll,
   RoomSettings,
   RoomSnapshot,
   VideoComment,
@@ -213,6 +214,33 @@ export function useRoomConnection({
             break;
           }
 
+          case 'poll:created': {
+            const poll = data.poll as RoomPoll;
+            if (!poll) break;
+            setRoom((prev) => {
+              if (!prev) return prev;
+              const existing = prev.polls ?? [];
+              if (existing.some((p) => p.id === poll.id)) return prev;
+              return { ...prev, polls: [...existing.slice(-9), poll] };
+            });
+            break;
+          }
+
+          case 'poll:updated': {
+            const poll = data.poll as RoomPoll;
+            if (!poll) break;
+            setRoom((prev) => {
+              if (!prev) return prev;
+              const existing = prev.polls ?? [];
+              const found = existing.some((p) => p.id === poll.id);
+              const nextPolls = found
+                ? existing.map((p) => (p.id === poll.id ? poll : p))
+                : [...existing.slice(-9), poll];
+              return { ...prev, polls: nextPolls };
+            });
+            break;
+          }
+
           case 'reaction:broadcast': {
             const reaction = data.reaction as FloatingReaction;
             if (!reaction) break;
@@ -342,6 +370,7 @@ export function useRoomConnection({
   const selfParticipant =
     room?.participants.find((p) => p.id === selfParticipantId) ?? null;
   const isHost = Boolean(selfParticipant?.isHost);
+  const canEditQueue = Boolean(selfParticipant?.isHost || selfParticipant?.canEditQueue);
 
   const optimisticUpdatePlayback = useCallback(
     (patch: Partial<PlaybackState>) => {
@@ -458,6 +487,59 @@ export function useRoomConnection({
     [sendEvent],
   );
 
+  const setParticipantQueueAccess = useCallback(
+    (targetParticipantId: string, allow: boolean) => {
+      return sendEvent({
+        type: 'participant:queue_access',
+        targetParticipantId,
+        canEditQueue: allow,
+      });
+    },
+    [sendEvent],
+  );
+
+  const addQueueItem = useCallback(
+    (params: { url?: string; videoId?: string; title?: string; author?: string; source?: MediaSource }) => {
+      return sendEvent({ type: 'queue:add', ...params });
+    },
+    [sendEvent],
+  );
+
+  const removeQueueItem = useCallback(
+    (itemId: string) => {
+      return sendEvent({ type: 'queue:remove', itemId });
+    },
+    [sendEvent],
+  );
+
+  const selectQueueIndex = useCallback(
+    (index: number) => {
+      return sendEvent({ type: 'queue:select', index });
+    },
+    [sendEvent],
+  );
+
+  const createPoll = useCallback(
+    (question: string, options: string[]) => {
+      return sendEvent({ type: 'poll:create', question, options });
+    },
+    [sendEvent],
+  );
+
+  const votePoll = useCallback(
+    (pollId: string, optionId: string) => {
+      return sendEvent({ type: 'poll:vote', pollId, optionId });
+    },
+    [sendEvent],
+  );
+
+  const closePoll = useCallback(
+    (pollId: string) => {
+      return sendEvent({ type: 'poll:close', pollId });
+    },
+    [sendEvent],
+  );
+
   const closeRoom = useCallback(() => {
     return sendEvent({ type: 'room:close' });
   }, [sendEvent]);
@@ -467,6 +549,7 @@ export function useRoomConnection({
     selfParticipant,
     selfParticipantId,
     isHost,
+    canEditQueue,
     connectionStatus,
     clockOffsetMs,
     floatingReactions,
@@ -484,6 +567,13 @@ export function useRoomConnection({
     transferHost,
     muteParticipant,
     kickParticipant,
+    setParticipantQueueAccess,
+    addQueueItem,
+    removeQueueItem,
+    selectQueueIndex,
+    createPoll,
+    votePoll,
+    closePoll,
     updateRoomSettings,
     closeRoom,
   };

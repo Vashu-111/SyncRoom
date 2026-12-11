@@ -4,6 +4,7 @@ import {
   Check,
   Copy,
   Crown,
+  Link2,
   ListMusic,
   LogOut,
   Maximize,
@@ -18,6 +19,7 @@ import {
   RefreshCw,
   Repeat,
   RotateCcw,
+  Search,
   Settings,
   SkipBack,
   SkipForward,
@@ -26,6 +28,7 @@ import {
   Users,
   Video,
   WifiOff,
+  X,
 } from 'lucide-react';
 import { BrandMark } from '../components/common/BrandMark.tsx';
 import { PWAInstallButton } from '../components/common/PWAInstallButton.tsx';
@@ -44,7 +47,7 @@ import { useRoomConnection } from '../hooks/useRoomConnection.ts';
 import { usePlaybackSync } from '../hooks/usePlaybackSync.ts';
 import { useLyrics } from '../hooks/useLyrics.ts';
 import { useVideoCaptions } from '../hooks/useVideoCaptions.ts';
-import { fetchVideoMetadata } from '../services/roomService.ts';
+import { fetchVideoMetadata, searchYouTubeMedia } from '../services/roomService.ts';
 import { YT_STATE, type YTPlayerInstance } from '../services/youtube.ts';
 import { formatTimestamp, parseYouTubeUrl } from '../utils/urlParser.ts';
 import type {
@@ -52,6 +55,7 @@ import type {
   MediaSource,
   PlaylistItem,
   RoomSnapshot,
+  SearchResultItem,
   UserPreferences,
 } from '../types/syncroom.ts';
 
@@ -96,6 +100,11 @@ export function WatchRoomPage({
     initialRoom?.playback.mediaSource ?? preferences.defaultSource,
   );
   const [mediaUrlInput, setMediaUrlInput] = useState('');
+  const [mediaInputMode, setMediaInputMode] = useState<'search' | 'link'>('search');
+  const [searchResults, setSearchResults] = useState<SearchResultItem[]>([]);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [hasSearched, setHasSearched] = useState(false);
   const [mediaInputError, setMediaInputError] = useState<string | null>(null);
   const [loadingMedia, setLoadingMedia] = useState(false);
   const [showLyricsPanel, setShowLyricsPanel] = useState(
@@ -114,6 +123,7 @@ export function WatchRoomPage({
     selfParticipant,
     selfParticipantId,
     isHost,
+    canEditQueue,
     connectionStatus,
     clockOffsetMs,
     floatingReactions,
@@ -131,6 +141,13 @@ export function WatchRoomPage({
     transferHost,
     muteParticipant,
     kickParticipant,
+    setParticipantQueueAccess,
+    addQueueItem,
+    removeQueueItem,
+    selectQueueIndex,
+    createPoll,
+    votePoll,
+    closePoll,
     updateRoomSettings,
     closeRoom,
   } = useRoomConnection({
@@ -190,9 +207,16 @@ export function WatchRoomPage({
   const handlePlayQueueIndex = useCallback(
     (index: number) => {
       const pb = latestPlaybackRef.current;
-      if (!pb || !isHost) return;
+      if (!pb) return;
       const item = pb.playlist[index];
       if (!item) return;
+
+      if (!isHost) {
+        if (canEditQueue) {
+          selectQueueIndex(index);
+        }
+        return;
+      }
 
       // Single source of truth: always play the exact videoId directly (playlistId: null)
       const nextPatch = {
@@ -209,7 +233,7 @@ export function WatchRoomPage({
       optimisticUpdatePlayback(nextPatch);
       publishPlaybackUpdate(nextPatch);
     },
-    [isHost, optimisticUpdatePlayback, publishPlaybackUpdate],
+    [isHost, canEditQueue, selectQueueIndex, optimisticUpdatePlayback, publishPlaybackUpdate],
   );
 
   const handleNativePlaylistLoaded = useCallback(
@@ -587,26 +611,176 @@ export function WatchRoomPage({
     [room, sourceSelector, selfParticipant?.displayName, publishPlaybackUpdate, showToast],
   );
 
+  const runHostSearch = useCallback(
+    async (rawQuery: string, sourceOverride?: MediaSource) => {
+      if (!isHost) return;
+      const query = rawQuery.trim();
+      if (query.length < 2) {
+        setSearchError('Type at least 2 characters to search.');
+        return;
+      }
+      setSearchError(null);
+      setMediaInputError(null);
+      setSearchLoading(true);
+      setHasSearched(true);
+      try {
+        const results = await searchYouTubeMedia({
+          roomCode,
+          sessionToken,
+          query,
+          source: sourceOverride ?? sourceSelector,
+        });
+        setSearchResults(results);
+      } catch (err) {
+        setSearchError(err instanceof Error ? err.message : 'Search unavailable right now.');
+        setSearchResults([]);
+      } finally {
+        setSearchLoading(false);
+      }
+    },
+    [isHost, roomCode, sessionToken, sourceSelector],
+  );
+
+  const handlePickSearchResult = useCallback(
+    (item: SearchResultItem, mode: 'play' | 'queue') => {
+      if (!room || !isHost) return;
+      const currentQueue = room.playback.playlist;
+      const effectiveSource = sourceSelector;
+
+      if (mode === 'queue') {
+        const newItem: PlaylistItem = {
+          id: crypto.randomUUID(),
+          videoId: item.videoId,
+          title: item.title,
+          author: item.author,
+          source: effectiveSource,
+          addedBy: selfParticipant?.displayName ?? 'Host',
+          duration: null,
+        };
+        const nextQueue = [...currentQueue, newItem];
+        const shouldStartImmediately = !room.playback.videoId && !room.playback.playlistId;
+
+        publishPlaybackUpdate({
+          playlist: nextQueue,
+          ...(shouldStartImmediately
+            ? {
+                mediaSource: effectiveSource,
+                videoId: newItem.videoId,
+                playlistId: null,
+                title: newItem.title,
+                author: newItem.author,
+                duration: null,
+                position: 0,
+                state: 'playing',
+                playlistIndex: nextQueue.length - 1,
+              }
+            : {}),
+        });
+        showToast('success', `Added "${item.title}" to queue.`);
+        return;
+      }
+
+      playlistHydrationRunRef.current++;
+      pendingPlaylistStartVideoIdRef.current = null;
+      let nextQueue = currentQueue;
+      let nextIndex = room.playback.playlistIndex;
+      const existingIdx = currentQueue.findIndex((q) => q.videoId === item.videoId);
+      if (existingIdx >= 0) {
+        nextIndex = existingIdx;
+      } else {
+        const newItem: PlaylistItem = {
+          id: crypto.randomUUID(),
+          videoId: item.videoId,
+          title: item.title,
+          author: item.author,
+          source: effectiveSource,
+          addedBy: selfParticipant?.displayName ?? 'Host',
+          duration: null,
+        };
+        nextQueue = [...currentQueue, newItem];
+        nextIndex = nextQueue.length - 1;
+      }
+
+      const nextPatch = {
+        mediaSource: effectiveSource,
+        videoId: item.videoId,
+        playlistId: null,
+        title: item.title,
+        author: item.author,
+        duration: null,
+        position: 0,
+        state: 'playing' as const,
+        playlist: nextQueue,
+        playlistIndex: nextIndex,
+      };
+      optimisticUpdatePlayback(nextPatch);
+      publishPlaybackUpdate(nextPatch);
+      if (effectiveSource === 'youtube_music') {
+        setShowLyricsPanel(true);
+      }
+      setSearchResults([]);
+      setHasSearched(false);
+      setMediaUrlInput('');
+    },
+    [
+      room,
+      isHost,
+      sourceSelector,
+      selfParticipant?.displayName,
+      optimisticUpdatePlayback,
+      publishPlaybackUpdate,
+      showToast,
+    ],
+  );
+
   const handleMediaFormSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (!mediaUrlInput.trim()) return;
+    const trimmed = mediaUrlInput.trim();
+    if (!trimmed) return;
+
     if (isHost) {
-      void loadOrQueueMedia(mediaUrlInput, 'play');
+      if (mediaInputMode === 'search') {
+        // Smart fallback: if the host pastes a YouTube URL while in Search mode, play it directly
+        const maybeUrl = parseYouTubeUrl(trimmed, sourceSelector);
+        if (maybeUrl.valid && /^https?:\/\//i.test(trimmed)) {
+          void loadOrQueueMedia(trimmed, 'play');
+          return;
+        }
+        void runHostSearch(trimmed);
+      } else {
+        void loadOrQueueMedia(trimmed, 'play');
+      }
+    } else if (canEditQueue) {
+      const parsed = parseYouTubeUrl(trimmed, sourceSelector);
+      if (!parsed.valid || !parsed.videoId) {
+        setMediaInputError(parsed.error || 'Paste a valid YouTube video or song link to add to queue.');
+        return;
+      }
+      setMediaInputError(null);
+      addQueueItem({ url: trimmed, source: parsed.source });
+      setMediaUrlInput('');
     } else if (room?.settings.allowParticipantRequests) {
-      const parsed = parseYouTubeUrl(mediaUrlInput, sourceSelector);
+      const parsed = parseYouTubeUrl(trimmed, sourceSelector);
       if (!parsed.valid) {
         setMediaInputError(parsed.error || 'Unsupported YouTube URL.');
         return;
       }
       setMediaInputError(null);
-      sendHostRequest({ requestType: 'queue_add', url: mediaUrlInput.trim() });
+      sendHostRequest({ requestType: 'queue_add', url: trimmed });
       setMediaUrlInput('');
     }
   };
 
   const handleRemoveQueueItem = (itemId: string) => {
     const pb = latestPlaybackRef.current;
-    if (!pb || !isHost) return;
+    if (!pb) return;
+    if (!isHost) {
+      if (canEditQueue) {
+        removeQueueItem(itemId);
+      }
+      return;
+    }
+
     const idx = pb.playlist.findIndex((i) => i.id === itemId);
     if (idx === -1) return;
 
@@ -666,17 +840,17 @@ export function WatchRoomPage({
 
   const handlePlayPrev = () => {
     const pb = latestPlaybackRef.current;
-    if (!pb || !isHost) return;
+    if (!pb || (!isHost && !canEditQueue)) return;
     if (pb.playlist.length > 0) {
       const curIdx = resolveCurrentQueueIndex();
       if (curIdx > 0) {
         handlePlayQueueIndex(curIdx - 1);
-      } else {
+      } else if (isHost) {
         hostRestartPlayback();
       }
       return;
     }
-    if (pb.playlistId && playerRef.current) {
+    if (isHost && pb.playlistId && playerRef.current) {
       try {
         playerRef.current.previousVideo();
       } catch {
@@ -687,7 +861,7 @@ export function WatchRoomPage({
 
   const handlePlayNext = () => {
     const pb = latestPlaybackRef.current;
-    if (!pb || !isHost) return;
+    if (!pb || (!isHost && !canEditQueue)) return;
     if (pb.playlist.length > 0) {
       const curIdx = resolveCurrentQueueIndex();
       if (curIdx >= 0 && curIdx + 1 < pb.playlist.length) {
@@ -695,7 +869,7 @@ export function WatchRoomPage({
       }
       return;
     }
-    if (pb.playlistId && playerRef.current) {
+    if (isHost && pb.playlistId && playerRef.current) {
       try {
         playerRef.current.nextVideo();
       } catch {
@@ -764,8 +938,33 @@ export function WatchRoomPage({
           ? 'var(--sr-danger)'
           : 'var(--sr-text-muted)';
 
+  const activeMediaIdForChat = room.playback.videoId || room.playback.playlistId;
+  const roomPolls = room.polls ?? [];
+  const totalChatItemsCount = room.messages.length + room.comments.length + roomPolls.length;
+  const showRoomWideAmbient = Boolean(
+    preferences.ambientLighting && hasMedia && liveAmbientColors.active,
+  );
+
   return (
-    <div className="sr-page min-h-screen flex flex-col pb-[env(safe-area-inset-bottom)]">
+    <div className="sr-page relative min-h-screen flex flex-col pb-[env(safe-area-inset-bottom)]">
+      {/* Room-Wide Far-Distance Ambient Light Spill (reaches distant controls, lyrics, header & sidebar softly) */}
+      {showRoomWideAmbient && (
+        <div
+          aria-hidden="true"
+          className="sr-ambient-layer pointer-events-none fixed inset-0 z-0 overflow-hidden select-none"
+          style={{
+            backgroundImage: [
+              'radial-gradient(62% 52% at 24% 22%, var(--sr-amb-tl) 0%, transparent 72%)',
+              'radial-gradient(58% 48% at 74% 18%, var(--sr-amb-tr) 0%, transparent 70%)',
+              'radial-gradient(62% 54% at 28% 82%, var(--sr-amb-bl) 0%, transparent 74%)',
+              'radial-gradient(56% 52% at 86% 78%, var(--sr-amb-far) 0%, transparent 72%)',
+            ].join(', '),
+            filter: 'blur(90px)',
+            opacity: room.playback.state === 'playing' ? 0.24 : 0.12,
+          }}
+        />
+      )}
+
       {/* Compact 52px Single-Row Room Header */}
       <header className="sr-header sticky top-0 z-30">
         <div className="max-w-[1680px] mx-auto px-3 sm:px-5 h-[52px] flex items-center justify-between gap-3">
@@ -960,7 +1159,7 @@ export function WatchRoomPage({
       )}
 
       {/* Main Responsive Workspace */}
-      <div className="flex-1 w-full max-w-[1680px] mx-auto flex flex-col lg:flex-row min-h-0">
+      <div className="relative z-10 flex-1 w-full max-w-[1680px] mx-auto flex flex-col lg:flex-row min-h-0">
         {/* PRIMARY MEDIA + SPLIT-STAGE LYRICS WORKSPACE */}
         <main className="flex-1 min-w-0 p-3 sm:p-5 space-y-3.5 overflow-y-auto overflow-x-clip">
           {/* Genuine Issue Banners (Only shown when action is actually needed) */}
@@ -1267,7 +1466,7 @@ export function WatchRoomPage({
                           id: 'chat',
                           label: 'Chat',
                           icon: MessageSquare,
-                          count: room.messages.length + room.comments.length,
+                          count: totalChatItemsCount,
                         },
                         { id: 'queue', label: 'Queue', icon: ListMusic, count: room.playback.playlist.length },
                         { id: 'people', label: 'People', icon: Users, count: onlineParticipants.length },
@@ -1339,7 +1538,9 @@ export function WatchRoomPage({
                       <ChatPanel
                         messages={room.messages}
                         comments={room.comments}
-                        currentMediaId={room.playback.videoId}
+                        polls={roomPolls}
+                        mediaSource={activeMediaSource}
+                        currentMediaId={activeMediaIdForChat}
                         liveTime={liveTime}
                         selfParticipantId={selfParticipantId}
                         hostParticipantId={room.hostParticipantId}
@@ -1349,6 +1550,9 @@ export function WatchRoomPage({
                         allowParticipantRequests={room.settings.allowParticipantRequests}
                         onSendMessage={sendChatMessage}
                         onAddComment={addVideoComment}
+                        onCreatePoll={createPoll}
+                        onVotePoll={votePoll}
+                        onClosePoll={closePoll}
                         onJumpLocal={jumpLocallyToTimestamp}
                         onHostSeekEveryone={hostSeekEveryone}
                         onRequestHostSeek={(ts, note) =>
@@ -1364,6 +1568,7 @@ export function WatchRoomPage({
                         currentVideoId={room.playback.videoId}
                         currentPlaylistId={room.playback.playlistId}
                         isHost={isHost}
+                        canEditQueue={canEditQueue}
                         mediaSource={activeMediaSource}
                         onSelectIndex={handlePlayQueueIndex}
                         onRemoveItem={handleRemoveQueueItem}
@@ -1379,6 +1584,7 @@ export function WatchRoomPage({
                         isHost={isHost}
                         hostRequests={hostRequests}
                         onTransferHost={transferHost}
+                        onToggleQueueAccess={setParticipantQueueAccess}
                         onToggleMute={muteParticipant}
                         onKick={kickParticipant}
                         onApproveSeekRequest={handleApproveRequest}
@@ -1396,107 +1602,295 @@ export function WatchRoomPage({
                 </div>
               )}
 
-              {/* Streamlined Inline Media URL Loader (Single Flat Surface, Zero Nested Cards) */}
-              {(isHost || room.settings.allowParticipantRequests) && (
-                <form
-                  onSubmit={handleMediaFormSubmit}
-                  className="pt-3 border-t sr-divider space-y-2"
-                >
-                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                    {/* Compact Mode Switcher */}
-                    <div
-                      className="inline-flex items-center p-0.5 shrink-0 self-start sm:self-auto"
-                      style={{
-                        backgroundColor: 'var(--sr-surface-2)',
-                        border: '1px solid var(--sr-border)',
-                        borderRadius: 'var(--sr-radius-control)',
-                      }}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => setSourceSelector('youtube')}
-                        className="h-8 px-2.5 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
-                        style={{
-                          borderRadius: 'calc(var(--sr-radius-control) - 3px)',
-                          backgroundColor:
-                            sourceSelector === 'youtube' ? 'var(--sr-surface)' : 'transparent',
-                          color:
-                            sourceSelector === 'youtube'
-                              ? 'var(--sr-text)'
-                              : 'var(--sr-text-secondary)',
-                        }}
-                      >
-                        <Video className="w-3.5 h-3.5 text-[var(--brand-accent)]" />
-                        Video
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setSourceSelector('youtube_music')}
-                        className="h-8 px-2.5 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
-                        style={{
-                          borderRadius: 'calc(var(--sr-radius-control) - 3px)',
-                          backgroundColor:
-                            sourceSelector === 'youtube_music'
-                              ? 'var(--brand-accent-soft)'
-                              : 'transparent',
-                          color:
-                            sourceSelector === 'youtube_music'
-                              ? 'var(--brand-accent)'
-                              : 'var(--sr-text-secondary)',
-                        }}
-                      >
-                        <Music2 className="w-3.5 h-3.5" />
-                        Music
-                      </button>
-                    </div>
-
-                    <input
-                      ref={mediaInputRef}
-                      type="text"
-                      value={mediaUrlInput}
-                      onChange={(e) => {
-                        setMediaUrlInput(e.target.value);
-                        setMediaInputError(null);
-                      }}
-                      placeholder={
-                        sourceSelector === 'youtube_music'
-                          ? 'Paste YouTube Music song, album, or playlist link...'
-                          : 'Paste YouTube video or playlist link...'
-                      }
-                      className="sr-input flex-1 min-w-0 h-9 px-3 text-sm"
-                    />
-
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="submit"
-                        disabled={loadingMedia || !mediaUrlInput.trim()}
-                        className="sr-btn-primary flex-1 sm:flex-initial h-9 px-4 text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-40 whitespace-nowrap"
-                      >
-                        {loadingMedia ? (
-                          <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <Play className="w-3.5 h-3.5 fill-white" />
-                        )}
-                        {isHost ? 'Play' : 'Suggest'}
-                      </button>
-                      {isHost && (
-                        <button
-                          type="button"
-                          disabled={loadingMedia || !mediaUrlInput.trim()}
-                          onClick={() => void loadOrQueueMedia(mediaUrlInput, 'queue')}
-                          className="sr-btn-secondary flex-1 sm:flex-initial h-9 px-3 text-xs font-semibold inline-flex items-center justify-center gap-1 disabled:opacity-40 whitespace-nowrap"
+              {/* Streamlined Inline Media Loader: Host Search + Link | Queue DJ Direct Add | Participant Suggest */}
+              {(isHost || canEditQueue || room.settings.allowParticipantRequests) && (
+                <div className="pt-3 border-t sr-divider space-y-2.5">
+                  <form onSubmit={handleMediaFormSubmit} className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {/* Video / Music Source Switcher */}
+                        <div
+                          className="inline-flex items-center p-0.5 shrink-0"
+                          style={{
+                            backgroundColor: 'var(--sr-surface-2)',
+                            border: '1px solid var(--sr-border)',
+                            borderRadius: 'var(--sr-radius-control)',
+                          }}
                         >
-                          <Plus className="w-3.5 h-3.5" />
-                          Queue
-                        </button>
+                          <button
+                            type="button"
+                            onClick={() => setSourceSelector('youtube')}
+                            className="h-7 px-2.5 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                            style={{
+                              borderRadius: 'calc(var(--sr-radius-control) - 3px)',
+                              backgroundColor:
+                                sourceSelector === 'youtube' ? 'var(--sr-surface)' : 'transparent',
+                              color:
+                                sourceSelector === 'youtube'
+                                  ? 'var(--sr-text)'
+                                  : 'var(--sr-text-secondary)',
+                            }}
+                          >
+                            <Video className="w-3.5 h-3.5 text-[var(--brand-accent)]" />
+                            Video
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSourceSelector('youtube_music')}
+                            className="h-7 px-2.5 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                            style={{
+                              borderRadius: 'calc(var(--sr-radius-control) - 3px)',
+                              backgroundColor:
+                                sourceSelector === 'youtube_music'
+                                  ? 'var(--brand-accent-soft)'
+                                  : 'transparent',
+                              color:
+                                sourceSelector === 'youtube_music'
+                                  ? 'var(--brand-accent)'
+                                  : 'var(--sr-text-secondary)',
+                            }}
+                          >
+                            <Music2 className="w-3.5 h-3.5" />
+                            Music
+                          </button>
+                        </div>
+
+                        {/* Host-only Search | Link Mode Switcher */}
+                        {isHost && (
+                          <div
+                            className="inline-flex items-center p-0.5 shrink-0"
+                            style={{
+                              backgroundColor: 'var(--sr-surface-2)',
+                              border: '1px solid var(--sr-border)',
+                              borderRadius: 'var(--sr-radius-control)',
+                            }}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setMediaInputMode('search');
+                                setMediaInputError(null);
+                              }}
+                              className="h-7 px-2.5 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                              style={{
+                                borderRadius: 'calc(var(--sr-radius-control) - 3px)',
+                                backgroundColor:
+                                  mediaInputMode === 'search' ? 'var(--sr-surface)' : 'transparent',
+                                color:
+                                  mediaInputMode === 'search'
+                                    ? 'var(--sr-text)'
+                                    : 'var(--sr-text-secondary)',
+                              }}
+                            >
+                              <Search className="w-3.5 h-3.5 text-[var(--brand-accent)]" />
+                              Search
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setMediaInputMode('link');
+                                setSearchError(null);
+                              }}
+                              className="h-7 px-2.5 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                              style={{
+                                borderRadius: 'calc(var(--sr-radius-control) - 3px)',
+                                backgroundColor:
+                                  mediaInputMode === 'link' ? 'var(--sr-surface)' : 'transparent',
+                                color:
+                                  mediaInputMode === 'link'
+                                    ? 'var(--sr-text)'
+                                    : 'var(--sr-text-secondary)',
+                              }}
+                            >
+                              <Link2 className="w-3.5 h-3.5" />
+                              Link
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      {!isHost && canEditQueue && (
+                        <span
+                          className="inline-flex items-center gap-1 text-xs font-semibold"
+                          style={{ color: 'var(--brand-accent)' }}
+                        >
+                          <ListMusic className="w-3.5 h-3.5" />
+                          Queue DJ access enabled
+                        </span>
                       )}
                     </div>
-                  </div>
 
-                  {mediaInputError && (
-                    <p className="text-xs font-medium text-[var(--sr-danger)]">{mediaInputError}</p>
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                      <input
+                        ref={mediaInputRef}
+                        type="text"
+                        value={mediaUrlInput}
+                        onChange={(e) => {
+                          setMediaUrlInput(e.target.value);
+                          setMediaInputError(null);
+                          setSearchError(null);
+                        }}
+                        placeholder={
+                          isHost && mediaInputMode === 'search'
+                            ? sourceSelector === 'youtube_music'
+                              ? 'Search YouTube Music songs, artists, or albums...'
+                              : 'Search YouTube videos directly without leaving SyncRoom...'
+                            : !isHost && canEditQueue
+                              ? 'Paste any YouTube or YouTube Music link to add directly to queue...'
+                              : sourceSelector === 'youtube_music'
+                                ? 'Paste YouTube Music song, album, or playlist link...'
+                                : 'Paste YouTube video or playlist link...'
+                        }
+                        className="sr-input flex-1 min-w-0 h-9 px-3 text-sm"
+                      />
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="submit"
+                          disabled={loadingMedia || searchLoading || !mediaUrlInput.trim()}
+                          className="sr-btn-primary flex-1 sm:flex-initial h-9 px-4 text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-40 whitespace-nowrap"
+                        >
+                          {loadingMedia || searchLoading ? (
+                            <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                          ) : isHost && mediaInputMode === 'search' ? (
+                            <Search className="w-3.5 h-3.5" />
+                          ) : !isHost && canEditQueue ? (
+                            <Plus className="w-3.5 h-3.5" />
+                          ) : (
+                            <Play className="w-3.5 h-3.5 fill-white" />
+                          )}
+                          {isHost
+                            ? mediaInputMode === 'search'
+                              ? 'Search'
+                              : 'Play'
+                            : canEditQueue
+                              ? 'Add to Queue'
+                              : 'Suggest'}
+                        </button>
+
+                        {isHost && mediaInputMode === 'link' && (
+                          <button
+                            type="button"
+                            disabled={loadingMedia || !mediaUrlInput.trim()}
+                            onClick={() => void loadOrQueueMedia(mediaUrlInput, 'queue')}
+                            className="sr-btn-secondary flex-1 sm:flex-initial h-9 px-3 text-xs font-semibold inline-flex items-center justify-center gap-1 disabled:opacity-40 whitespace-nowrap"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            Queue
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {(mediaInputError || searchError) && (
+                      <p className="text-xs font-medium text-[var(--sr-danger)]">
+                        {mediaInputError || searchError}
+                      </p>
+                    )}
+                  </form>
+
+                  {/* Host-Only Inline Search Results Tray */}
+                  {isHost && mediaInputMode === 'search' && (hasSearched || searchResults.length > 0) && (
+                    <div
+                      className="sr-panel overflow-hidden"
+                      style={{ borderColor: 'var(--sr-border-strong)' }}
+                    >
+                      <div
+                        className="px-3.5 py-2 border-b sr-divider flex items-center justify-between gap-2 text-xs"
+                        style={{ backgroundColor: 'var(--sr-surface-2)' }}
+                      >
+                        <span className="font-semibold text-[var(--sr-text)]">
+                          {searchLoading
+                            ? 'Searching YouTube...'
+                            : `${searchResults.length} results`}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSearchResults([]);
+                            setHasSearched(false);
+                            setSearchError(null);
+                          }}
+                          className="text-[var(--sr-text-muted)] hover:text-[var(--sr-text)] inline-flex items-center gap-1 text-[11px]"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                          Close
+                        </button>
+                      </div>
+
+                      {searchLoading ? (
+                        <div className="px-4 py-8 flex items-center justify-center gap-2 text-xs text-[var(--sr-text-secondary)]">
+                          <RefreshCw className="w-4 h-4 animate-spin text-[var(--brand-accent)]" />
+                          Finding matching {sourceSelector === 'youtube_music' ? 'songs' : 'videos'}...
+                        </div>
+                      ) : searchResults.length === 0 ? (
+                        <div className="px-4 py-6 text-center text-xs text-[var(--sr-text-muted)]">
+                          No results found. Try different keywords or switch to Link mode.
+                        </div>
+                      ) : (
+                        <ul className="max-h-72 overflow-y-auto divide-y sr-divider">
+                          {searchResults.map((item) => (
+                            <li
+                              key={item.videoId}
+                              className="px-3 py-2.5 flex items-center justify-between gap-3 hover:bg-[var(--sr-surface-2)]/60 transition-colors"
+                            >
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <div
+                                  className="relative w-16 aspect-video overflow-hidden shrink-0"
+                                  style={{
+                                    borderRadius: 'calc(var(--sr-radius-control) - 5px)',
+                                    backgroundColor: 'var(--sr-surface-2)',
+                                    border: '1px solid var(--sr-border)',
+                                  }}
+                                >
+                                  <img
+                                    src={item.thumbnailUrl}
+                                    alt=""
+                                    referrerPolicy="no-referrer"
+                                    className="w-full h-full object-cover"
+                                  />
+                                  {item.durationText && (
+                                    <span className="absolute bottom-0.5 right-0.5 px-1 py-0.2 rounded bg-black/80 text-[10px] font-mono text-white leading-tight">
+                                      {item.durationText}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="min-w-0">
+                                  <p className="text-xs font-semibold text-[var(--sr-text)] line-clamp-1">
+                                    {item.title}
+                                  </p>
+                                  <p className="text-[11px] text-[var(--sr-text-muted)] truncate mt-0.5">
+                                    {item.author}
+                                    {item.viewsText ? ` · ${item.viewsText}` : ''}
+                                  </p>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => handlePickSearchResult(item, 'play')}
+                                  className="sr-btn-primary h-7 px-2.5 text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                                >
+                                  <Play className="w-3 h-3 fill-white" />
+                                  Play
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handlePickSearchResult(item, 'queue')}
+                                  className="sr-btn-secondary h-7 px-2.5 text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                                >
+                                  <Plus className="w-3 h-3" />
+                                  Queue
+                                </button>
+                              </div>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
                   )}
-                </form>
+                </div>
               )}
             </div>
 
@@ -1555,7 +1949,7 @@ export function WatchRoomPage({
                       id: 'chat',
                       label: 'Chat',
                       icon: MessageSquare,
-                      count: room.messages.length + room.comments.length,
+                      count: totalChatItemsCount,
                     },
                     { id: 'queue', label: 'Queue', icon: ListMusic, count: room.playback.playlist.length },
                     { id: 'people', label: 'People', icon: Users, count: onlineParticipants.length },
@@ -1627,7 +2021,9 @@ export function WatchRoomPage({
                   <ChatPanel
                     messages={room.messages}
                     comments={room.comments}
-                    currentMediaId={room.playback.videoId}
+                    polls={roomPolls}
+                    mediaSource={activeMediaSource}
+                    currentMediaId={activeMediaIdForChat}
                     liveTime={liveTime}
                     selfParticipantId={selfParticipantId}
                     hostParticipantId={room.hostParticipantId}
@@ -1637,6 +2033,9 @@ export function WatchRoomPage({
                     allowParticipantRequests={room.settings.allowParticipantRequests}
                     onSendMessage={sendChatMessage}
                     onAddComment={addVideoComment}
+                    onCreatePoll={createPoll}
+                    onVotePoll={votePoll}
+                    onClosePoll={closePoll}
                     onJumpLocal={jumpLocallyToTimestamp}
                     onHostSeekEveryone={hostSeekEveryone}
                     onRequestHostSeek={(ts, note) =>
@@ -1652,6 +2051,7 @@ export function WatchRoomPage({
                     currentVideoId={room.playback.videoId}
                     currentPlaylistId={room.playback.playlistId}
                     isHost={isHost}
+                    canEditQueue={canEditQueue}
                     mediaSource={activeMediaSource}
                     onSelectIndex={handlePlayQueueIndex}
                     onRemoveItem={handleRemoveQueueItem}
@@ -1667,6 +2067,7 @@ export function WatchRoomPage({
                     isHost={isHost}
                     hostRequests={hostRequests}
                     onTransferHost={transferHost}
+                    onToggleQueueAccess={setParticipantQueueAccess}
                     onToggleMute={muteParticipant}
                     onKick={kickParticipant}
                     onApproveSeekRequest={handleApproveRequest}
@@ -1698,10 +2099,7 @@ export function WatchRoomPage({
                     id: 'chat',
                     label: 'Chat',
                     icon: MessageSquare,
-                    count:
-                      room.messages.length + room.comments.length > 0
-                        ? room.messages.length + room.comments.length
-                        : null,
+                    count: totalChatItemsCount > 0 ? totalChatItemsCount : null,
                   },
                   {
                     id: 'queue',
@@ -1759,7 +2157,9 @@ export function WatchRoomPage({
                 <ChatPanel
                   messages={room.messages}
                   comments={room.comments}
-                  currentMediaId={room.playback.videoId}
+                  polls={roomPolls}
+                  mediaSource={activeMediaSource}
+                  currentMediaId={activeMediaIdForChat}
                   liveTime={liveTime}
                   selfParticipantId={selfParticipantId}
                   hostParticipantId={room.hostParticipantId}
@@ -1769,6 +2169,9 @@ export function WatchRoomPage({
                   allowParticipantRequests={room.settings.allowParticipantRequests}
                   onSendMessage={sendChatMessage}
                   onAddComment={addVideoComment}
+                  onCreatePoll={createPoll}
+                  onVotePoll={votePoll}
+                  onClosePoll={closePoll}
                   onJumpLocal={jumpLocallyToTimestamp}
                   onHostSeekEveryone={hostSeekEveryone}
                   onRequestHostSeek={(ts, note) =>
@@ -1785,6 +2188,7 @@ export function WatchRoomPage({
                   currentVideoId={room.playback.videoId}
                   currentPlaylistId={room.playback.playlistId}
                   isHost={isHost}
+                  canEditQueue={canEditQueue}
                   mediaSource={activeMediaSource}
                   onSelectIndex={handlePlayQueueIndex}
                   onRemoveItem={handleRemoveQueueItem}
@@ -1801,6 +2205,7 @@ export function WatchRoomPage({
                   isHost={isHost}
                   hostRequests={hostRequests}
                   onTransferHost={transferHost}
+                  onToggleQueueAccess={setParticipantQueueAccess}
                   onToggleMute={muteParticipant}
                   onKick={kickParticipant}
                   onApproveSeekRequest={handleApproveRequest}

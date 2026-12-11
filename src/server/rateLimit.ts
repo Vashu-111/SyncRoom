@@ -62,3 +62,5 @@ export const chatLimiter = new SlidingWindowRateLimiter(15, 10_000);
 export const commentLimiter = new SlidingWindowRateLimiter(10, 30_000);
 export const reactionLimiter = new SlidingWindowRateLimiter(10, 5_000);
 export const playbackCommandLimiter = new SlidingWindowRateLimiter(25, 5_000);
+export const searchLimiter = new SlidingWindowRateLimiter(20, 60_000);
+export const pollLimiter = new SlidingWindowRateLimiter(6, 60_000);

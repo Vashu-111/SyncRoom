@@ -6,7 +6,7 @@ import {
   type YTPlayerInstance,
 } from '../../services/youtube.ts';
 import type { MediaSource } from '../../types/syncroom.ts';
-import type { LiveAmbientColors, RgbColor } from '../../hooks/useDynamicVideoColors.ts';
+import type { LiveAmbientColors } from '../../hooks/useDynamicVideoColors.ts';
 
 interface YouTubePlayerProps {
   playerRef: React.MutableRefObject<YTPlayerInstance | null>;
@@ -24,10 +24,6 @@ interface YouTubePlayerProps {
   onPlaybackRateChange: (rate: number) => void;
   onApiChange?: () => void;
   onQuickLoadSample?: (url: string, source: MediaSource) => void;
-}
-
-function rgbaStr(c: RgbColor, alpha: number): string {
-  return `rgba(${c.r}, ${c.g}, ${c.b}, ${alpha})`;
 }
 
 export function YouTubePlayer({
@@ -152,55 +148,54 @@ export function YouTubePlayer({
 
   const showAmbient = Boolean(ambientLighting && hasMedia && videoId && !apiError);
   const hasLiveZones = Boolean(liveAmbientColors?.active);
-  const ambientThumbFallbackUrl = videoId ? `/api/media/thumb/${videoId}/hqdefault` : null;
 
-  const liveIntensity = isPlaying ? 0.56 + (liveAmbientColors?.pulse ?? 0.3) * 0.16 : 0.34;
-  const ambientGradient = hasLiveZones && liveAmbientColors
-    ? [
-        `radial-gradient(62% 58% at 14% 16%, ${rgbaStr(liveAmbientColors.topLeft, liveIntensity)} 0%, transparent 72%)`,
-        `radial-gradient(62% 58% at 86% 18%, ${rgbaStr(liveAmbientColors.topRight, liveIntensity * 0.94)} 0%, transparent 72%)`,
-        `radial-gradient(64% 58% at 18% 86%, ${rgbaStr(liveAmbientColors.bottomLeft, liveIntensity * 0.88)} 0%, transparent 74%)`,
-        `radial-gradient(64% 58% at 84% 84%, ${rgbaStr(liveAmbientColors.bottomRight, liveIntensity * 0.92)} 0%, transparent 74%)`,
-        `radial-gradient(75% 75% at 50% 50%, ${rgbaStr(liveAmbientColors.dominant, liveIntensity * 0.58)} 0%, transparent 78%)`,
-      ].join(', ')
-    : undefined;
+  const nearGradient = [
+    'radial-gradient(60% 56% at 14% 16%, var(--sr-amb-tl) 0%, transparent 72%)',
+    'radial-gradient(60% 56% at 86% 18%, var(--sr-amb-tr) 0%, transparent 72%)',
+    'radial-gradient(62% 58% at 18% 86%, var(--sr-amb-bl) 0%, transparent 74%)',
+    'radial-gradient(62% 58% at 84% 84%, var(--sr-amb-br) 0%, transparent 74%)',
+    'radial-gradient(72% 72% at 50% 50%, var(--sr-amb-core) 0%, transparent 76%)',
+  ].join(', ');
+
+  const farDistanceGradient = [
+    'radial-gradient(56% 52% at 20% 24%, var(--sr-amb-tl) 0%, transparent 74%)',
+    'radial-gradient(56% 52% at 80% 26%, var(--sr-amb-tr) 0%, transparent 74%)',
+    'radial-gradient(60% 54% at 26% 78%, var(--sr-amb-bl) 0%, transparent 76%)',
+    'radial-gradient(60% 54% at 76% 76%, var(--sr-amb-br) 0%, transparent 76%)',
+    'radial-gradient(70% 66% at 50% 52%, var(--sr-amb-far) 0%, transparent 78%)',
+  ].join(', ');
 
   return (
     <div className="relative isolate w-full">
-      {/* Live Video-Reactive Ambient Mode Halo (4-corner directional lighting synced to current playback position) */}
-      {showAmbient && (
+      {/* Wide-Distance Video-Reactive Ambient Lighting (soft far throw onto surrounding UI, GPU-interpolated live scenes) */}
+      {showAmbient && hasLiveZones && (
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute -inset-5 sm:-inset-9 -z-10 select-none overflow-visible"
+          className="pointer-events-none absolute inset-0 -z-10 select-none overflow-visible"
         >
-          {/* Soft poster base bleed for instant lock before frame analysis finishes */}
-          {ambientThumbFallbackUrl && (
-            <div
-              className="absolute inset-2 transition-opacity duration-1000"
-              style={{
-                backgroundImage: `url(${ambientThumbFallbackUrl})`,
-                backgroundSize: 'cover',
-                backgroundPosition: 'center',
-                filter: 'blur(60px) saturate(1.85)',
-                opacity: hasLiveZones ? (isPlaying ? 0.24 : 0.14) : isPlaying ? 0.48 : 0.28,
-                borderRadius: 'var(--sr-radius-player)',
-              }}
-            />
-          )}
+          {/* Far-reach optical glow: softly reaches distant controls, lyrics, header & sidebar without harsh brightness */}
+          <div
+            className={`sr-ambient-layer absolute -inset-x-20 -inset-y-24 sm:-inset-x-36 sm:-inset-y-36 lg:-inset-x-48 lg:-inset-y-44 ${
+              isPlaying ? 'sr-ambient-halo' : ''
+            }`}
+            style={{
+              backgroundImage: farDistanceGradient,
+              filter: 'blur(110px) saturate(1.12)',
+              opacity: isPlaying ? 0.56 : 0.30,
+              borderRadius: '44px',
+            }}
+          />
 
-          {/* Live 4-corner timeline-reactive color wash */}
-          {ambientGradient && (
-            <div
-              className={`absolute inset-0 ${isPlaying ? 'sr-ambient-halo' : ''}`}
-              style={{
-                backgroundImage: ambientGradient,
-                filter: 'blur(42px) saturate(1.45)',
-                borderRadius: 'calc(var(--sr-radius-player) + 16px)',
-                transition: 'background-image 1200ms ease, opacity 900ms ease',
-                opacity: isPlaying ? 0.95 : 0.65,
-              }}
-            />
-          )}
+          {/* Near directional edge halo: smooth 4-corner light spill right around the video frame */}
+          <div
+            className="sr-ambient-layer absolute -inset-8 sm:-inset-14 lg:-inset-18"
+            style={{
+              backgroundImage: nearGradient,
+              filter: 'blur(58px) saturate(1.18)',
+              opacity: isPlaying ? 0.66 : 0.36,
+              borderRadius: 'calc(var(--sr-radius-player) + 24px)',
+            }}
+          />
         </div>
       )}
 

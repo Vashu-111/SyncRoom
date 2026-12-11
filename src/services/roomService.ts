@@ -1,5 +1,10 @@
 import { authFetch, getOptionalFirebaseToken } from '../lib/firebase.ts';
-import type { LyricsPayload, MediaSource, RoomSnapshot } from '../types/syncroom.ts';
+import type {
+  LyricsPayload,
+  MediaSource,
+  RoomSnapshot,
+  SearchResultItem,
+} from '../types/syncroom.ts';
 
 export interface CreateRoomResponse {
   room: RoomSnapshot;
@@ -132,6 +137,26 @@ export async function closeHostedRoom(roomCode: string): Promise<void> {
 export async function fetchVideoMetadata(videoId: string): Promise<YouTubeMetaResponse> {
   const res = await fetch(`/api/media/meta?videoId=${encodeURIComponent(videoId)}`);
   return parseJsonOrThrow<YouTubeMetaResponse>(res);
+}
+
+export async function searchYouTubeMedia(params: {
+  roomCode: string;
+  sessionToken: string;
+  query: string;
+  source: MediaSource;
+}): Promise<SearchResultItem[]> {
+  const qs = new URLSearchParams({
+    roomCode: params.roomCode,
+    q: params.query,
+    source: params.source,
+  });
+  const res = await fetch(`/api/media/search?${qs.toString()}`, {
+    headers: {
+      'x-session-token': params.sessionToken,
+    },
+  });
+  const data = await parseJsonOrThrow<{ results: SearchResultItem[] }>(res);
+  return data.results;
 }
 
 export async function fetchLyrics(params: {

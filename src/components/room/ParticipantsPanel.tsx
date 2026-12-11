@@ -1,4 +1,4 @@
-import { Crown, MicOff, Shield, UserMinus, Volume2 } from 'lucide-react';
+import { Crown, ListMusic, MicOff, Shield, UserMinus, Volume2 } from 'lucide-react';
 import { formatTimestamp } from '../../utils/urlParser.ts';
 import type { HostRequestItem, Participant } from '../../types/syncroom.ts';
 
@@ -8,6 +8,7 @@ interface ParticipantsPanelProps {
   isHost: boolean;
   hostRequests: HostRequestItem[];
   onTransferHost: (participantId: string) => void;
+  onToggleQueueAccess: (participantId: string, allow: boolean) => void;
   onToggleMute: (participantId: string, isMuted: boolean) => void;
   onKick: (participantId: string) => void;
   onApproveSeekRequest: (req: HostRequestItem) => void;
@@ -20,6 +21,7 @@ export function ParticipantsPanel({
   isHost,
   hostRequests,
   onTransferHost,
+  onToggleQueueAccess,
   onToggleMute,
   onKick,
   onApproveSeekRequest,
@@ -107,6 +109,7 @@ export function ParticipantsPanel({
       <div className="flex-1 overflow-y-auto divide-y sr-divider">
         {sorted.map((p) => {
           const isSelf = p.id === selfParticipantId;
+          const hasQueueAccess = Boolean(!p.isHost && p.canEditQueue);
           return (
             <div key={p.id} className="px-4 py-3 flex items-center justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
@@ -132,7 +135,7 @@ export function ParticipantsPanel({
                       <span className="text-xs text-[var(--sr-text-muted)] shrink-0">(You)</span>
                     )}
                   </div>
-                  <div className="flex items-center gap-1.5 text-xs text-[var(--sr-text-secondary)]">
+                  <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-[var(--sr-text-secondary)]">
                     {p.isHost ? (
                       <span
                         className="inline-flex items-center gap-1 font-medium"
@@ -140,6 +143,14 @@ export function ParticipantsPanel({
                       >
                         <Crown className="w-3 h-3" />
                         Host
+                      </span>
+                    ) : hasQueueAccess ? (
+                      <span
+                        className="inline-flex items-center gap-1 font-medium"
+                        style={{ color: 'var(--brand-accent)' }}
+                      >
+                        <ListMusic className="w-3 h-3" />
+                        Queue DJ
                       </span>
                     ) : (
                       <span>Participant</span>
@@ -164,6 +175,33 @@ export function ParticipantsPanel({
 
               {isHost && !isSelf && (
                 <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => onToggleQueueAccess(p.id, !hasQueueAccess)}
+                    title={
+                      hasQueueAccess
+                        ? 'Revoke queue editing access'
+                        : 'Allow participant to add & manage queue'
+                    }
+                    aria-label={
+                      hasQueueAccess
+                        ? `Revoke queue access from ${p.displayName}`
+                        : `Grant queue access to ${p.displayName}`
+                    }
+                    aria-pressed={hasQueueAccess}
+                    className="sr-btn-icon w-8 h-8 flex items-center justify-center"
+                    style={
+                      hasQueueAccess
+                        ? {
+                            backgroundColor: 'var(--brand-accent-soft)',
+                            color: 'var(--brand-accent)',
+                            borderColor: 'var(--brand-accent-border)',
+                          }
+                        : undefined
+                    }
+                  >
+                    <ListMusic className="w-3.5 h-3.5" />
+                  </button>
                   <button
                     type="button"
                     onClick={() => onToggleMute(p.id, !p.isMuted)}

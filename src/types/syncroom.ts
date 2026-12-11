@@ -43,6 +43,7 @@ export interface Participant {
   id: string;
   displayName: string;
   isHost: boolean;
+  canEditQueue?: boolean;
   isMuted: boolean;
   isOnline: boolean;
   joinedAt: string;
@@ -72,6 +73,33 @@ export interface VideoComment {
   createdAt: string;
 }
 
+export interface RoomPollOption {
+  id: string;
+  label: string;
+  voterIds: string[];
+}
+
+export interface RoomPoll {
+  id: string;
+  roomCode: string;
+  creatorParticipantId: string;
+  creatorName: string;
+  question: string;
+  options: RoomPollOption[];
+  isClosed: boolean;
+  createdAt: string;
+}
+
+export interface SearchResultItem {
+  videoId: string;
+  title: string;
+  author: string;
+  durationText: string | null;
+  viewsText: string | null;
+  thumbnailUrl: string;
+  source: MediaSource;
+}
+
 export interface RoomSnapshot {
   id: string;
   roomCode: string;
@@ -85,6 +113,7 @@ export interface RoomSnapshot {
   participants: Participant[];
   messages: ChatMessage[];
   comments: VideoComment[];
+  polls?: RoomPoll[];
   hostGraceEndsAt: number | null;
 }
 
