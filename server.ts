@@ -589,7 +589,25 @@ async function startServer() {
 
   // --- HTTP + WEBSOCKET SERVER ---
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({ noServer: true });
+
+  server.on('upgrade', (request, socket, head) => {
+    try {
+      const url = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
+      if (url.pathname === '/ws') {
+        wss.handleUpgrade(request, socket, head, (ws) => {
+          wss.emit('connection', ws, request);
+        });
+        return;
+      }
+      // In production (no Vite HMR), reject unexpected upgrade paths cleanly
+      if (process.env['NODE_ENV'] === 'production') {
+        socket.destroy();
+      }
+    } catch {
+      socket.destroy();
+    }
+  });
 
   // WebSocket heartbeat to detect silent network drops cleanly
   const wsHeartbeatInterval = setInterval(() => {
@@ -1210,8 +1228,14 @@ async function startServer() {
     });
   } else {
     const { createServer: createViteServer } = await import('vite');
+    const hmrDisabled = process.env['DISABLE_HMR'] === 'true';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        ws: { server },
+        hmr: hmrDisabled ? false : { server },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
