@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   Check,
@@ -32,6 +32,7 @@ import {
 } from 'lucide-react';
 import { BrandMark } from '../components/common/BrandMark.tsx';
 import { PWAInstallButton } from '../components/common/PWAInstallButton.tsx';
+import { AmbientCrossfadeLayer } from '../components/player/AmbientCrossfadeLayer.tsx';
 import { YouTubePlayer } from '../components/player/YouTubePlayer.tsx';
 import { SubtitlesPopover } from '../components/player/SubtitlesPopover.tsx';
 import { FloatingReactionsOverlay } from '../components/reactions/FloatingReactionsOverlay.tsx';
@@ -427,6 +428,23 @@ export function WatchRoomPage({
     isPlaying: room?.playback.state === 'playing',
     enabled: true,
   });
+
+  const hasMediaNow = Boolean(room?.playback.videoId || room?.playback.playlistId);
+  const showRoomWideAmbient = Boolean(
+    preferences.ambientLighting && hasMediaNow && liveAmbientColors.active,
+  );
+
+  // Zero-blur wide-distance room wash: soft multi-stop alpha falloff reaches header, lyrics & sidebar at 60fps
+  const roomAmbientGradient = useMemo(() => {
+    if (!showRoomWideAmbient) return null;
+    const { topLeft: tl, topRight: tr, bottomLeft: bl, secondary: far } = liveAmbientColors;
+    return [
+      `radial-gradient(54% 44% at 24% 18%, rgba(${tl.r}, ${tl.g}, ${tl.b}, 0.22) 0%, rgba(${tl.r}, ${tl.g}, ${tl.b}, 0.09) 42%, rgba(${tl.r}, ${tl.g}, ${tl.b}, 0) 100%)`,
+      `radial-gradient(50% 42% at 76% 16%, rgba(${tr.r}, ${tr.g}, ${tr.b}, 0.18) 0%, rgba(${tr.r}, ${tr.g}, ${tr.b}, 0.07) 42%, rgba(${tr.r}, ${tr.g}, ${tr.b}, 0) 100%)`,
+      `radial-gradient(52% 46% at 28% 78%, rgba(${bl.r}, ${bl.g}, ${bl.b}, 0.16) 0%, rgba(${bl.r}, ${bl.g}, ${bl.b}, 0.06) 44%, rgba(${bl.r}, ${bl.g}, ${bl.b}, 0) 100%)`,
+      `radial-gradient(48% 44% at 84% 76%, rgba(${far.r}, ${far.g}, ${far.b}, 0.15) 0%, rgba(${far.r}, ${far.g}, ${far.b}, 0.05) 44%, rgba(${far.r}, ${far.g}, ${far.b}, 0) 100%)`,
+    ].join(', ');
+  }, [showRoomWideAmbient, liveAmbientColors]);
 
   // Independent Video Subtitles controller (strictly separate from Music Lyrics)
   const captions = useVideoCaptions({
@@ -941,27 +959,15 @@ export function WatchRoomPage({
   const activeMediaIdForChat = room.playback.videoId || room.playback.playlistId;
   const roomPolls = room.polls ?? [];
   const totalChatItemsCount = room.messages.length + room.comments.length + roomPolls.length;
-  const showRoomWideAmbient = Boolean(
-    preferences.ambientLighting && hasMedia && liveAmbientColors.active,
-  );
 
   return (
-    <div className="sr-page relative min-h-screen flex flex-col pb-[env(safe-area-inset-bottom)]">
-      {/* Room-Wide Far-Distance Ambient Light Spill (reaches distant controls, lyrics, header & sidebar softly) */}
-      {showRoomWideAmbient && (
-        <div
-          aria-hidden="true"
-          className="sr-ambient-layer pointer-events-none fixed inset-0 z-0 overflow-hidden select-none"
-          style={{
-            backgroundImage: [
-              'radial-gradient(62% 52% at 24% 22%, var(--sr-amb-tl) 0%, transparent 72%)',
-              'radial-gradient(58% 48% at 74% 18%, var(--sr-amb-tr) 0%, transparent 70%)',
-              'radial-gradient(62% 54% at 28% 82%, var(--sr-amb-bl) 0%, transparent 74%)',
-              'radial-gradient(56% 52% at 86% 78%, var(--sr-amb-far) 0%, transparent 72%)',
-            ].join(', '),
-            filter: 'blur(90px)',
-            opacity: room.playback.state === 'playing' ? 0.24 : 0.12,
-          }}
+    <div className="sr-page relative min-h-screen flex flex-col overflow-x-clip pb-[env(safe-area-inset-bottom)]">
+      {/* Room-Wide Far-Distance Ambient Light Spill (non-fixed, zero-blur GPU opacity cross-fade — zero flicker) */}
+      {showRoomWideAmbient && roomAmbientGradient && (
+        <AmbientCrossfadeLayer
+          gradient={roomAmbientGradient}
+          opacity={room.playback.state === 'playing' ? 1 : 0.48}
+          className="absolute inset-0 z-0 overflow-hidden"
         />
       )}
 
@@ -2085,8 +2091,8 @@ export function WatchRoomPage({
             className="hidden lg:flex flex-col w-[348px] xl:w-[376px] shrink-0 border-l sr-divider h-[calc(100vh-52px)] sticky top-[52px]"
             style={{
               backgroundColor: 'var(--sr-surface)',
-              backdropFilter: 'blur(var(--sr-blur)) saturate(var(--sr-blur-sat))',
-              WebkitBackdropFilter: 'blur(var(--sr-blur)) saturate(var(--sr-blur-sat))',
+              backdropFilter: 'var(--sr-backdrop)',
+              WebkitBackdropFilter: 'var(--sr-backdrop)',
             }}
           >
             <div

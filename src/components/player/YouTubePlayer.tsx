@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Music2, PlayCircle, RefreshCw } from 'lucide-react';
 import {
   describeYouTubeError,
@@ -6,7 +6,17 @@ import {
   type YTPlayerInstance,
 } from '../../services/youtube.ts';
 import type { MediaSource } from '../../types/syncroom.ts';
-import type { LiveAmbientColors } from '../../hooks/useDynamicVideoColors.ts';
+import type { LiveAmbientColors, RgbColor } from '../../hooks/useDynamicVideoColors.ts';
+import { AmbientCrossfadeLayer } from './AmbientCrossfadeLayer.tsx';
+
+function softRadial(
+  pos: string,
+  size: string,
+  c: RgbColor,
+  peak: number,
+): string {
+  return `radial-gradient(${size} at ${pos}, rgba(${c.r}, ${c.g}, ${c.b}, ${peak}) 0%, rgba(${c.r}, ${c.g}, ${c.b}, ${(peak * 0.45).toFixed(3)}) 34%, rgba(${c.r}, ${c.g}, ${c.b}, ${(peak * 0.12).toFixed(3)}) 64%, rgba(${c.r}, ${c.g}, ${c.b}, 0) 100%)`;
+}
 
 interface YouTubePlayerProps {
   playerRef: React.MutableRefObject<YTPlayerInstance | null>;
@@ -149,54 +159,27 @@ export function YouTubePlayer({
   const showAmbient = Boolean(ambientLighting && hasMedia && videoId && !apiError);
   const hasLiveZones = Boolean(liveAmbientColors?.active);
 
-  const nearGradient = [
-    'radial-gradient(60% 56% at 14% 16%, var(--sr-amb-tl) 0%, transparent 72%)',
-    'radial-gradient(60% 56% at 86% 18%, var(--sr-amb-tr) 0%, transparent 72%)',
-    'radial-gradient(62% 58% at 18% 86%, var(--sr-amb-bl) 0%, transparent 74%)',
-    'radial-gradient(62% 58% at 84% 84%, var(--sr-amb-br) 0%, transparent 74%)',
-    'radial-gradient(72% 72% at 50% 50%, var(--sr-amb-core) 0%, transparent 76%)',
-  ].join(', ');
-
-  const farDistanceGradient = [
-    'radial-gradient(56% 52% at 20% 24%, var(--sr-amb-tl) 0%, transparent 74%)',
-    'radial-gradient(56% 52% at 80% 26%, var(--sr-amb-tr) 0%, transparent 74%)',
-    'radial-gradient(60% 54% at 26% 78%, var(--sr-amb-bl) 0%, transparent 76%)',
-    'radial-gradient(60% 54% at 76% 76%, var(--sr-amb-br) 0%, transparent 76%)',
-    'radial-gradient(70% 66% at 50% 52%, var(--sr-amb-far) 0%, transparent 78%)',
-  ].join(', ');
+  // Soft Gaussian-like radial falloff gradients: wide-distance optical reach with ZERO filter:blur() GPU cost
+  const wideAmbientGradient = useMemo(() => {
+    if (!showAmbient || !hasLiveZones || !liveAmbientColors) return null;
+    return [
+      softRadial('24% 26%', '46% 44%', liveAmbientColors.topLeft, 0.36),
+      softRadial('76% 26%', '46% 44%', liveAmbientColors.topRight, 0.34),
+      softRadial('26% 74%', '48% 46%', liveAmbientColors.bottomLeft, 0.32),
+      softRadial('74% 74%', '48% 46%', liveAmbientColors.bottomRight, 0.33),
+      softRadial('50% 50%', '58% 54%', liveAmbientColors.dominant, 0.24),
+    ].join(', ');
+  }, [showAmbient, hasLiveZones, liveAmbientColors]);
 
   return (
     <div className="relative isolate w-full">
-      {/* Wide-Distance Video-Reactive Ambient Lighting (soft far throw onto surrounding UI, GPU-interpolated live scenes) */}
-      {showAmbient && hasLiveZones && (
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-0 -z-10 select-none overflow-visible"
-        >
-          {/* Far-reach optical glow: softly reaches distant controls, lyrics, header & sidebar without harsh brightness */}
-          <div
-            className={`sr-ambient-layer absolute -inset-x-20 -inset-y-24 sm:-inset-x-36 sm:-inset-y-36 lg:-inset-x-48 lg:-inset-y-44 ${
-              isPlaying ? 'sr-ambient-halo' : ''
-            }`}
-            style={{
-              backgroundImage: farDistanceGradient,
-              filter: 'blur(110px) saturate(1.12)',
-              opacity: isPlaying ? 0.56 : 0.30,
-              borderRadius: '44px',
-            }}
-          />
-
-          {/* Near directional edge halo: smooth 4-corner light spill right around the video frame */}
-          <div
-            className="sr-ambient-layer absolute -inset-8 sm:-inset-14 lg:-inset-18"
-            style={{
-              backgroundImage: nearGradient,
-              filter: 'blur(58px) saturate(1.18)',
-              opacity: isPlaying ? 0.66 : 0.36,
-              borderRadius: 'calc(var(--sr-radius-player) + 24px)',
-            }}
-          />
-        </div>
+      {/* Zero-Blur Wide-Distance Live Ambient Glow (GPU opacity cross-fade only — smooth on low-end & high-end devices) */}
+      {showAmbient && wideAmbientGradient && (
+        <AmbientCrossfadeLayer
+          gradient={wideAmbientGradient}
+          opacity={isPlaying ? 1 : 0.55}
+          className="absolute -inset-x-24 -inset-y-24 sm:-inset-x-44 sm:-inset-y-36 lg:-inset-x-56 lg:-inset-y-44 -z-10"
+        />
       )}
 
       <div

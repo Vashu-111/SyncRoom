@@ -1,38 +1,6 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
-/* Typed CSS <color> properties enable smooth GPU cross-fading of multi-stop ambient gradients */
-@property --sr-amb-tl {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: rgba(255, 0, 51, 0);
-}
-@property --sr-amb-tr {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: rgba(255, 0, 51, 0);
-}
-@property --sr-amb-bl {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: rgba(255, 0, 51, 0);
-}
-@property --sr-amb-br {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: rgba(255, 0, 51, 0);
-}
-@property --sr-amb-core {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: rgba(255, 0, 51, 0);
-}
-@property --sr-amb-far {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: rgba(255, 0, 51, 0);
-}
-
 @theme {
   --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
   --font-sans: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
@@ -42,7 +10,7 @@
 /* ============================================================================
    SYNCROOM UNIFIED DESIGN TOKEN SYSTEM
    Primary Brand Accent: YouTube-inspired Red (#FF0033) — ALWAYS preserved
-   Live Video Dynamic Atmosphere: --sr-dyn-r/g/b & --sr-amb-*
+   Live Video Dynamic Atmosphere: --sr-dyn-r/g/b & --sr-dyn2-r/g/b
    6 Distinct Design Languages x Light & Dark Appearances
    ============================================================================ */
 
@@ -83,6 +51,7 @@
   --sr-border-width: 1px;
   --sr-blur: 0px;
   --sr-blur-sat: 140%;
+  --sr-backdrop: none;
   --sr-transition: 180ms cubic-bezier(0.2, 0, 0, 1);
 
   --sr-radius-card: 22px;
@@ -395,8 +364,9 @@
 
 [data-design="liquid-glass"] {
   --sr-font-heading: "Outfit", -apple-system, BlinkMacSystemFont, sans-serif;
-  --sr-blur: 28px;
-  --sr-blur-sat: 185%;
+  --sr-blur: 18px;
+  --sr-blur-sat: 165%;
+  --sr-backdrop: blur(18px) saturate(165%);
   --sr-radius-card: 26px;
   --sr-radius-panel: 24px;
   --sr-radius-control: 18px;
@@ -406,8 +376,8 @@
 }
 
 [data-design="liquid-glass"] .sr-btn-secondary {
-  backdrop-filter: blur(20px) saturate(180%);
-  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  backdrop-filter: blur(14px) saturate(155%);
+  -webkit-backdrop-filter: blur(14px) saturate(155%);
   box-shadow: var(--sr-inset-highlight);
 }
 
@@ -474,8 +444,9 @@
 [data-design="classic"] {
   --sr-font-heading: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
   --sr-heading-tracking: -0.025em;
-  --sr-blur: 18px;
-  --sr-blur-sat: 165%;
+  --sr-blur: 14px;
+  --sr-blur-sat: 150%;
+  --sr-backdrop: blur(14px) saturate(150%);
   --sr-radius-card: 16px;
   --sr-radius-panel: 16px;
   --sr-radius-control: 12px;
@@ -545,8 +516,8 @@
 .sr-header {
   background-color: var(--sr-header-bg);
   border-bottom: var(--sr-border-width) var(--sr-border-style) var(--sr-border);
-  backdrop-filter: blur(var(--sr-blur)) saturate(var(--sr-blur-sat));
-  -webkit-backdrop-filter: blur(var(--sr-blur)) saturate(var(--sr-blur-sat));
+  backdrop-filter: var(--sr-backdrop);
+  -webkit-backdrop-filter: var(--sr-backdrop);
 }
 
 .sr-card {
@@ -555,8 +526,8 @@
   border: var(--sr-border-width) var(--sr-border-style) var(--sr-border);
   border-radius: var(--sr-radius-card);
   box-shadow: var(--sr-shadow-card), var(--sr-inset-highlight);
-  backdrop-filter: blur(var(--sr-blur)) saturate(var(--sr-blur-sat));
-  -webkit-backdrop-filter: blur(var(--sr-blur)) saturate(var(--sr-blur-sat));
+  backdrop-filter: var(--sr-backdrop);
+  -webkit-backdrop-filter: var(--sr-backdrop);
   transition: background-color var(--sr-transition), border-color var(--sr-transition), box-shadow var(--sr-transition);
 }
 
@@ -572,8 +543,8 @@
   border: var(--sr-border-width) solid var(--sr-border-strong);
   border-radius: var(--sr-radius-card);
   box-shadow: var(--sr-shadow-dialog), var(--sr-inset-highlight);
-  backdrop-filter: blur(calc(var(--sr-blur) + 8px)) saturate(var(--sr-blur-sat));
-  -webkit-backdrop-filter: blur(calc(var(--sr-blur) + 8px)) saturate(var(--sr-blur-sat));
+  backdrop-filter: blur(18px) saturate(155%);
+  -webkit-backdrop-filter: blur(18px) saturate(155%);
 }
 
 .sr-popover {
@@ -582,8 +553,8 @@
   border: var(--sr-border-width) solid var(--sr-border-strong);
   border-radius: var(--sr-radius-panel);
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.32), var(--sr-inset-highlight);
-  backdrop-filter: blur(calc(var(--sr-blur) + 10px)) saturate(var(--sr-blur-sat));
-  -webkit-backdrop-filter: blur(calc(var(--sr-blur) + 10px)) saturate(var(--sr-blur-sat));
+  backdrop-filter: blur(18px) saturate(155%);
+  -webkit-backdrop-filter: blur(18px) saturate(155%);
 }
 
 .sr-panel {
@@ -592,8 +563,8 @@
   border: var(--sr-border-width) var(--sr-border-style) var(--sr-border);
   border-radius: var(--sr-radius-panel);
   box-shadow: var(--sr-shadow-card), var(--sr-inset-highlight);
-  backdrop-filter: blur(var(--sr-blur)) saturate(var(--sr-blur-sat));
-  -webkit-backdrop-filter: blur(var(--sr-blur)) saturate(var(--sr-blur-sat));
+  backdrop-filter: var(--sr-backdrop);
+  -webkit-backdrop-filter: var(--sr-backdrop);
 }
 
 .sr-input {
@@ -678,32 +649,6 @@
 .sr-divider {
   border-color: var(--sr-border);
   border-style: var(--sr-border-style);
-}
-
-/* YouTube-style Ambient Lighting — wide-distance optical spill with GPU-smooth color transitions */
-@keyframes sr-ambient-breathe {
-  0%, 100% {
-    transform: scale(1.02) translate3d(0, 0, 0);
-  }
-  50% {
-    transform: scale(1.07) translate3d(0, 4px, 0);
-  }
-}
-
-.sr-ambient-layer {
-  transition:
-    --sr-amb-tl 2400ms ease-in-out,
-    --sr-amb-tr 2400ms ease-in-out,
-    --sr-amb-bl 2400ms ease-in-out,
-    --sr-amb-br 2400ms ease-in-out,
-    --sr-amb-core 2400ms ease-in-out,
-    --sr-amb-far 2800ms ease-in-out,
-    opacity 900ms ease;
-  will-change: transform, opacity;
-}
-
-.sr-ambient-halo {
-  animation: sr-ambient-breathe 11s ease-in-out infinite;
 }
 
 /* Custom subtle scrollbars */

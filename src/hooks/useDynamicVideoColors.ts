@@ -17,8 +17,8 @@ export interface FrameColorZones {
 
 export interface LiveAmbientColors extends FrameColorZones {
   active: boolean;
-  /** Subtle animated pulse factor [0..1] that responds smoothly during playback */
-  pulse: number;
+  /** Discrete scene index (changes every ~6s or on seek/track change — zero per-frame React thrash) */
+  sceneIndex: number;
 }
 
 // Prefer actual video frames (1, 2, 3) first so ambient color reflects real video scenes rather than just the cover thumbnail
@@ -71,7 +71,7 @@ function hslToRgb(h: number, s: number, l: number): RgbColor {
 }
 
 /**
- * Keeps ambient tones natural and soft (never blown-out neon, never muddy gray).
+ * Keeps ambient tones natural and refined (never garish neon, never muddy gray).
  */
 function refineAmbientTone(rgb: RgbColor, minLight = 0.30, maxLight = 0.58): RgbColor {
   const hsl = rgbToHsl(rgb);
@@ -130,7 +130,6 @@ function sampleRegionAverage(
       const min = Math.min(r, g, b);
       const sat = max === 0 ? 0 : (max - min) / max;
       const luma = (r + g + b) / 765;
-      // Ignore near-black letterbox pixels and pure-white text blowouts
       if (luma < 0.04 || luma > 0.96) continue;
       const weight = 0.25 + sat * 1.45;
       rSum += r * weight;
@@ -155,8 +154,8 @@ interface ExtractedFrameInfo {
 
 function extractFrameInfo(img: HTMLImageElement): ExtractedFrameInfo | null {
   const canvas = document.createElement('canvas');
-  const W = 40;
-  const H = 22;
+  const W = 32;
+  const H = 18;
   canvas.width = W;
   canvas.height = H;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
@@ -164,7 +163,6 @@ function extractFrameInfo(img: HTMLImageElement): ExtractedFrameInfo | null {
 
   const srcH = img.naturalHeight || 360;
   const srcW = img.naturalWidth || 480;
-  // Crop top/bottom 14% of 4:3 YouTube stills to eliminate black letterbox bars
   const cropY = Math.round(srcH * 0.14);
   const cropH = Math.max(1, srcH - cropY * 2);
 
@@ -179,7 +177,6 @@ function extractFrameInfo(img: HTMLImageElement): ExtractedFrameInfo | null {
   const bottomLeft = sampleRegionAverage(data, W, 0, halfH, halfW, H);
   const bottomRight = sampleRegionAverage(data, W, halfW, halfH, W, H);
 
-  // Build 12 hue buckets to find the richest real color clusters in this frame
   const buckets = Array.from({ length: 12 }, () => ({ r: 0, g: 0, b: 0, score: 0 }));
   for (let i = 0; i < data.length; i += 4) {
     const r = data[i];
@@ -222,18 +219,10 @@ function extractFrameInfo(img: HTMLImageElement): ExtractedFrameInfo | null {
   };
 }
 
-/**
- * Builds a rich multi-scene color timeline from the extracted video frames.
- * - For real multi-scene videos (frames 1, 2, 3 differ), uses those genuine video frames
- *   plus rotated/blended lighting phases so colors actively evolve as scenes change.
- * - For static album-art music videos (frames are identical), creates natural lighting shifts
- *   purely from the real artwork's extracted edge & cluster colors (zero artificial rainbow colors).
- */
 function buildSceneSequence(infos: ExtractedFrameInfo[]): FrameColorZones[] {
   if (infos.length === 0) return [];
   const baseZones = infos.map((info) => info.zones);
 
-  // Measure inter-frame color variance across the real video stills
   let maxDiff = 0;
   for (let i = 0; i < baseZones.length; i++) {
     for (let j = i + 1; j < baseZones.length; j++) {
@@ -247,7 +236,6 @@ function buildSceneSequence(infos: ExtractedFrameInfo[]): FrameColorZones[] {
   }
 
   if (baseZones.length >= 3 && maxDiff > 28) {
-    // Distinct video scenes exist! Build an 8-scene live sequence cycling through actual video moments
     const [f0, f1, f2] = baseZones;
     const f3 = baseZones[3] ?? interpolateZones(f0, f2, 0.5);
     return [
@@ -290,7 +278,7 @@ function buildSceneSequence(infos: ExtractedFrameInfo[]): FrameColorZones[] {
     ];
   }
 
-  // Static cover-art video: orbit the real extracted artwork colors gracefully across the 4 lighting zones
+  // Static album-art track: rotate the real extracted artwork palette gracefully across corners
   const first = infos[0];
   const p = first.palette;
   const c0 = p[0] ?? first.zones.topLeft;
@@ -338,17 +326,13 @@ function loadImage(src: string): Promise<HTMLImageElement | null> {
   });
 }
 
-function rgbCss(c: RgbColor, alpha = 1): string {
-  return alpha >= 1 ? `rgb(${c.r}, ${c.g}, ${c.b})` : `rgba(${c.r}, ${c.g}, ${c.b}, ${alpha})`;
-}
-
-// Client-side cache so jumping between playlist tracks responds immediately
+// Client-side cache so switching back to a track in a playlist is instant
 const videoSceneCache = new Map<string, FrameColorZones[]>();
 
 /**
- * Samples real YouTube video frames (1.jpg, 2.jpg, 3.jpg, hqdefault.jpg) via our same-origin
- * proxy, builds a multi-scene lighting timeline, shifts smoothly during active playback every
- * few seconds (and immediately on seek), and writes GPU-interpolated CSS color tokens onto :root.
+ * Samples real YouTube video frames (1, 2, 3, hqdefault) once per videoId,
+ * quantizes scene transitions to once every ~6 seconds (or immediately on seek)
+ * so there is ZERO per-frame main-thread work and ZERO :root style thrashing.
  */
 export function useDynamicVideoColors(params: {
   videoId: string | null;
@@ -357,9 +341,8 @@ export function useDynamicVideoColors(params: {
   isPlaying: boolean;
   enabled: boolean;
 }): LiveAmbientColors {
-  const { videoId, liveTime, duration, isPlaying, enabled } = params;
+  const { videoId, liveTime, duration, enabled } = params;
   const [scenes, setScenes] = useState<FrameColorZones[] | null>(null);
-  const [phaseTick, setPhaseTick] = useState(0);
   const mountedVideoRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -377,7 +360,6 @@ export function useDynamicVideoColors(params: {
 
     let cancelled = false;
     void (async () => {
-      // Load real video frames 1, 2, 3 + hqdefault in parallel so we don't get stuck on cover art
       const loaded = await Promise.all(
         VIDEO_FRAME_SLOTS.map((slot) => loadImage(`/api/media/thumb/${videoId}/${slot}`)),
       );
@@ -406,21 +388,19 @@ export function useDynamicVideoColors(params: {
     };
   }, [videoId]);
 
-  // Smooth periodic live cadence while playing so lighting breathes and transitions smoothly
-  useEffect(() => {
-    if (!isPlaying || !videoId) return;
-    const timer = window.setInterval(() => {
-      setPhaseTick((t) => (t + 1) % 3600);
-    }, 1500);
-    return () => window.clearInterval(timer);
-  }, [isPlaying, videoId]);
+  // Quantize to an integer scene index that changes only once every ~6 seconds (or on seek)
+  const sceneCount = scenes?.length ?? 0;
+  const cadenceStep = Math.floor(liveTime / 6);
+  const macroStep =
+    duration > 15 && sceneCount > 1 ? Math.floor((liveTime / duration) * sceneCount) : 0;
+  const sceneIndex = sceneCount <= 1 ? 0 : (cadenceStep + macroStep) % sceneCount;
 
-  // Compute current live scene colors driven by playback timestamp (shifts visibly every ~5s + instant on seek)
+  // Only updates when video changes or discrete sceneIndex flips (~once per 6s)
   const liveColors = useMemo<LiveAmbientColors>(() => {
     if (!videoId || !scenes || scenes.length === 0) {
       return {
         active: false,
-        pulse: 0,
+        sceneIndex: 0,
         dominant: NEUTRAL_RGB,
         secondary: NEUTRAL_RGB,
         topLeft: NEUTRAL_RGB,
@@ -430,35 +410,20 @@ export function useDynamicVideoColors(params: {
       };
     }
 
-    if (scenes.length === 1) {
-      return {
-        ...scenes[0],
-        active: true,
-        pulse: isPlaying ? 0.5 + 0.5 * Math.sin(phaseTick * 0.55) : 0.2,
-      };
-    }
-
-    // Combine macro video position (for genuine seek response) with active ~5.5s scene cadence
-    const macroOffset = duration > 15 ? (liveTime / duration) * scenes.length : 0;
-    const liveCycle = liveTime / 5.5;
-    const combinedPos = (liveCycle + macroOffset * 0.65) % scenes.length;
-
-    const idxA = Math.floor(combinedPos);
-    const idxB = (idxA + 1) % scenes.length;
-    const frac = combinedPos - idxA;
-
-    const interpolated = interpolateZones(scenes[idxA], scenes[idxB], frac);
+    const activeScene = scenes[sceneIndex] ?? scenes[0];
     return {
-      ...interpolated,
+      ...activeScene,
       active: true,
-      pulse: isPlaying ? 0.5 + 0.5 * Math.sin(liveTime * 0.6 + phaseTick * 0.35) : 0.18,
+      sceneIndex,
     };
-  }, [videoId, scenes, liveTime, duration, isPlaying, phaseTick]);
+  }, [videoId, scenes, sceneIndex]);
 
-  // Sync live colors to :root CSS variables & registered @property <color> tokens (accent red #FF0033 stays intact)
+  // Update :root page theme tint ONLY when the track's base palette changes (NOT during playback!)
+  // This prevents full-document style recalculation & backdrop-filter flickering on mobile devices.
+  const baseTrackScene = scenes?.[0] ?? null;
   useEffect(() => {
     const root = document.documentElement;
-    if (!liveColors.active || !enabled) {
+    if (!baseTrackScene || !videoId || !enabled) {
       root.style.setProperty('--sr-dyn-active', '0');
       root.style.removeProperty('--sr-dyn-r');
       root.style.removeProperty('--sr-dyn-g');
@@ -466,31 +431,17 @@ export function useDynamicVideoColors(params: {
       root.style.removeProperty('--sr-dyn2-r');
       root.style.removeProperty('--sr-dyn2-g');
       root.style.removeProperty('--sr-dyn2-b');
-      root.style.setProperty('--sr-amb-tl', 'rgba(255, 0, 51, 0)');
-      root.style.setProperty('--sr-amb-tr', 'rgba(255, 0, 51, 0)');
-      root.style.setProperty('--sr-amb-bl', 'rgba(255, 0, 51, 0)');
-      root.style.setProperty('--sr-amb-br', 'rgba(255, 0, 51, 0)');
-      root.style.setProperty('--sr-amb-core', 'rgba(255, 0, 51, 0)');
-      root.style.setProperty('--sr-amb-far', 'rgba(255, 0, 51, 0)');
       return;
     }
 
     root.style.setProperty('--sr-dyn-active', '1');
-    root.style.setProperty('--sr-dyn-r', String(liveColors.dominant.r));
-    root.style.setProperty('--sr-dyn-g', String(liveColors.dominant.g));
-    root.style.setProperty('--sr-dyn-b', String(liveColors.dominant.b));
-    root.style.setProperty('--sr-dyn2-r', String(liveColors.secondary.r));
-    root.style.setProperty('--sr-dyn2-g', String(liveColors.secondary.g));
-    root.style.setProperty('--sr-dyn2-b', String(liveColors.secondary.b));
-
-    // GPU-interpolated ambient stops (moderate, refined color intensity — distance comes from wide glow spread)
-    root.style.setProperty('--sr-amb-tl', rgbCss(liveColors.topLeft, 0.56));
-    root.style.setProperty('--sr-amb-tr', rgbCss(liveColors.topRight, 0.52));
-    root.style.setProperty('--sr-amb-bl', rgbCss(liveColors.bottomLeft, 0.48));
-    root.style.setProperty('--sr-amb-br', rgbCss(liveColors.bottomRight, 0.50));
-    root.style.setProperty('--sr-amb-core', rgbCss(liveColors.dominant, 0.36));
-    root.style.setProperty('--sr-amb-far', rgbCss(liveColors.secondary, 0.32));
-  }, [liveColors, enabled]);
+    root.style.setProperty('--sr-dyn-r', String(baseTrackScene.dominant.r));
+    root.style.setProperty('--sr-dyn-g', String(baseTrackScene.dominant.g));
+    root.style.setProperty('--sr-dyn-b', String(baseTrackScene.dominant.b));
+    root.style.setProperty('--sr-dyn2-r', String(baseTrackScene.secondary.r));
+    root.style.setProperty('--sr-dyn2-g', String(baseTrackScene.secondary.g));
+    root.style.setProperty('--sr-dyn2-b', String(baseTrackScene.secondary.b));
+  }, [videoId, baseTrackScene, enabled]);
 
   // Clean up dynamic CSS variables when leaving the Watch Room
   useEffect(() => {
@@ -503,12 +454,6 @@ export function useDynamicVideoColors(params: {
       root.style.removeProperty('--sr-dyn2-r');
       root.style.removeProperty('--sr-dyn2-g');
       root.style.removeProperty('--sr-dyn2-b');
-      root.style.setProperty('--sr-amb-tl', 'rgba(255, 0, 51, 0)');
-      root.style.setProperty('--sr-amb-tr', 'rgba(255, 0, 51, 0)');
-      root.style.setProperty('--sr-amb-bl', 'rgba(255, 0, 51, 0)');
-      root.style.setProperty('--sr-amb-br', 'rgba(255, 0, 51, 0)');
-      root.style.setProperty('--sr-amb-core', 'rgba(255, 0, 51, 0)');
-      root.style.setProperty('--sr-amb-far', 'rgba(255, 0, 51, 0)');
     };
   }, []);
 
